@@ -7,6 +7,7 @@ const { getSafeLayout } = require("../../utils/layout");
 const { getDataMode, captureAuthAuthority, isCurrentAuthAuthority } = require("../../utils/auth");
 const { captureGuestAuthority, isCurrentGuestAuthority, createGuestTurnId } = require("../../utils/guest-session");
 const {
+  CHAT_REPLY_WAIT_MS,
   listSessions,
   createSession,
   listMessages,
@@ -17,6 +18,27 @@ const {
 
 const PENDING_POLL_LIMIT = 6;
 const PENDING_POLL_INTERVAL_MS = 5000;
+const ASSISTANT_TYPING_INTERVAL_MS = 115;
+const chatWaitExpired = () => Object.assign(new Error("Chat reply wait expired"), { code: "CHAT_REPLY_WAIT_EXPIRED" });
+const remainingChatWait = (deadline) => {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw chatWaitExpired();
+  return remaining;
+};
+const waitForChatReply = (deadline, work) => {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(chatWaitExpired()), remainingChatWait(deadline));
+  });
+  const result = Promise.resolve().then(() => {
+    remainingChatWait(deadline);
+    return work();
+  }).then((data) => {
+    remainingChatWait(deadline);
+    return data;
+  });
+  return Promise.race([result, timeout]).finally(() => clearTimeout(timer));
+};
 const pendingOwner = (authority) => authority && authority.identity ? `authenticated:${authority.identity.userId}` : "";
 const hasServerMessageTime = (message) => typeof message.createdAt === "string" && Number.isFinite(Date.parse(message.createdAt));
 const hasRecoveryApology = (message) => message.role === "assistant" && message.recoveryApology === true && hasServerMessageTime(message);
@@ -608,7 +630,7 @@ Page({
     });
   },
 
-  animateAssistantMessage(message, onComplete, isCurrent = this.captureViewGuard()) {
+  animateAssistantMessage(message, onComplete, isCurrent = this.captureViewGuard(), deadline = Infinity) {
     if (!isCurrent()) return;
     this.clearAssistantTypingTimers();
     const chunks = splitTypingChunks(message.text);
@@ -620,9 +642,21 @@ Page({
       return;
     }
 
+    if (Date.now() + (chunks.length - 1) * ASSISTANT_TYPING_INTERVAL_MS >= deadline) {
+      this.pushAssistantTypingFrame(message, message.text, true, isCurrent);
+      if (onComplete) onComplete();
+      return;
+    }
+
     chunks.forEach((chunk, index) => {
       const showChunk = () => {
         if (!isCurrent()) return;
+        if (Date.now() >= deadline) {
+          this.clearAssistantTypingTimers();
+          this.pushAssistantTypingFrame(message, message.text, true, isCurrent);
+          if (onComplete) onComplete();
+          return;
+        }
         text += chunk;
         const done = index === chunks.length - 1;
         this.pushAssistantTypingFrame(message, text, done, isCurrent);
@@ -631,7 +665,7 @@ Page({
       // Preserve the established typing cadence, without delaying the first
       // reviewed chunk after the complete API response has arrived.
       if (index === 0) showChunk();
-      else this.typingTimers.push(setTimeout(showChunk, index * 115));
+      else this.typingTimers.push(setTimeout(showChunk, index * ASSISTANT_TYPING_INTERVAL_MS));
     });
   },
 
@@ -835,6 +869,7 @@ Page({
     const authority = this.captureAuthenticatedPageAuthority();
     const isCurrent = () => this.isCurrentAuthenticatedPageAuthority(authority);
     if (!isCurrent() || readPendingChatTurn(pendingOwner(authority))) return;
+    const deadline = Date.now() + CHAT_REPLY_WAIT_MS;
     this.messageRevision += 1;
     this.pendingPollAttempts = 0;
     let pending = null;
@@ -846,8 +881,6 @@ Page({
       text,
       createdAt: nowIso()
     });
-    const ensureSession = this.ensureAuthenticatedSession(authority);
-
     this.setData({
       input: "",
       canSend: false,
@@ -859,13 +892,21 @@ Page({
       scrollTarget: ""
     }, () => { if (isCurrent()) this.scrollTo("chat-bottom"); });
     this.refocusInput();
-    ensureSession
-      .then((session) => {
-        if (!isCurrent()) throw staleChatAuthority();
-        pending = writePendingChatTurn({ owner: pendingOwner(authority), sessionId: session.id, turnId, content: text, createdAt: optimisticUserMessage.createdAt });
-        this.setData({ hasPendingTurn: true });
-        return postMessage(session.id, text, turnId);
-      })
+    waitForChatReply(deadline, async () => {
+      const session = await this.ensureAuthenticatedSession(authority);
+      if (!isCurrent()) throw staleChatAuthority();
+      remainingChatWait(deadline);
+      pending = writePendingChatTurn({ owner: pendingOwner(authority), sessionId: session.id, turnId, content: text, createdAt: optimisticUserMessage.createdAt });
+      const timeout = deadline - Date.now();
+      if (timeout <= 0) {
+        clearPendingChatTurn(pending);
+        pending = null;
+        throw chatWaitExpired();
+      }
+      const response = postMessage(session.id, text, turnId, timeout);
+      this.setData({ hasPendingTurn: true });
+      return response;
+    })
       .then((data) => {
         if (!isCurrent()) return;
         this.markReplyTiming("responseMs");
@@ -924,7 +965,7 @@ Page({
         }, () => {
           if (!isCurrent()) return;
           this.scrollTo("chat-bottom");
-          this.animateAssistantMessage(assistantMessage, null, isCurrent);
+          this.animateAssistantMessage(assistantMessage, null, isCurrent, deadline);
         });
       })
       .catch(() => {
@@ -942,6 +983,7 @@ Page({
 
   sendLocalMessage(text) {
     if (this.data.isSending || getDataMode() !== "guest") return;
+    const deadline = Date.now() + CHAT_REPLY_WAIT_MS;
     const authority = this.captureGuestPageAuthority();
     const isCurrent = () => this.isCurrentGuestPageAuthority(authority);
     const turnId = createGuestTurnId();
@@ -968,11 +1010,12 @@ Page({
       this.refocusInput();
     });
 
-    postGuestMessage({
+    waitForChatReply(deadline, () => postGuestMessage({
       content: text,
       turnId,
       authority: authority.session,
       isCurrent,
+      deadline,
       recentMessages: nextMessages.slice(0, -1).slice(-24).map((message) => ({
         id: message.id,
         role: message.role,
@@ -981,7 +1024,7 @@ Page({
         promptVersion: message.promptVersion || null,
         interactionMoveEnvelope: message.interactionMoveEnvelope || null
       })).filter((message) => message.role !== "system")
-    })
+    }))
       .then((data) => {
         if (!isCurrent()) return;
         this.markReplyTiming("responseMs");
@@ -1035,12 +1078,17 @@ Page({
         }, () => {
           if (!isCurrent()) return;
           this.scrollTo("chat-bottom");
-          this.animateAssistantMessage(reply, null, isCurrent);
+          this.animateAssistantMessage(reply, null, isCurrent, deadline);
         });
       })
-      .catch(() => {
+      .catch((error) => {
         if (!isCurrent()) return;
         this.stopReplyTiming();
+        if (error?.code === "CHAT_REPLY_WAIT_EXPIRED" || error?.details?.reason === "GUEST_EXECUTION_UNKNOWN") {
+          this.setData({ isSending: false, isTyping: false, replyStatusText: "你刚才写的话还在，发送结果暂时无法确认。" });
+          this.refocusInput();
+          return;
+        }
         const systemMessage = {
           id: `system-status:${userMessage.id}`,
           role: "system",

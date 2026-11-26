@@ -160,9 +160,11 @@ assert(!clientSource.includes("latestSubmittedTurnRef"));
 
 const expectedCompletionPaths = [
   "auth-retry-failure",
+  "auth-retry-lookup",
   "auth-retry-success",
   "auth-retry-transport",
   "auth-submit-failure",
+  "auth-submit-lookup",
   "auth-submit-success",
   "auth-submit-transport",
   "guest-retry-failure",
@@ -205,5 +207,16 @@ assert.equal(
 );
 assert(writerSource.includes("setExecutionStatus((current) =>"));
 assert(writerSource.includes("setErrorMessage((current) =>"));
+
+assert(clientSource.includes("const signal = AbortSignal.timeout(waitMs)"));
+assert(clientSource.includes("signal.aborted || performance.now() >= deadline"));
+assert.equal(clientSource.match(/method: "POST",\s*(?:auth: false,\s*)?signal: wait\?\.signal,/g)?.length, 4);
+assert.equal(clientSource.match(/assertReplyInTime\(wait\);/g)?.length, 4);
+assert(clientSource.includes('code: "SEND_STATUS_UNKNOWN"'));
+assert(clientSource.includes("message.id !== pendingAssistantId && (unconfirmed || message.id !== optimisticId)"));
+assert(clientSource.includes("historyOnly=1&turnId=\${encodeURIComponent(turnId)}"));
+assert(clientSource.includes("turn?.turnId !== turnId || turn.userMessage?.id !== turnId"));
+assert(clientSource.includes("if (!isCurrent() || !current.some((message) => message.id === turnId)) return current;"));
+assert(clientSource.includes("wait ? committedAssistantMessage.content : \"\""));
 
 console.log("chat turn result authority check passed");

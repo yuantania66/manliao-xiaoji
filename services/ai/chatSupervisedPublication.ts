@@ -12,10 +12,11 @@ export type ChatSupervisionLimits = {
   totalMs: number;
   classificationMs: number;
   requestMs: number;
+  reviewMs?: number;
   transientRetries: 0 | 1;
 };
 
-export type ChatSupervisionOptions = { supervisor: ChatSupervisor; limits: ChatSupervisionLimits };
+export type ChatSupervisionOptions = { supervisor: ChatSupervisor; limits: ChatSupervisionLimits; turnDeadlineAt?: number };
 
 export type ChatPublicationTrace = {
   version: 1;
@@ -61,12 +62,14 @@ const runUntilAborted = <T>(signal: AbortSignal, work: (signal: AbortSignal) => 
   }, reject).then(() => signal.removeEventListener("abort", abort));
 });
 
-export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { supervisor, limits }: ChatSupervisionOptions) => {
-  if (![limits.totalMs, limits.classificationMs, limits.requestMs].every(value => Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647) ||
+export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { supervisor, limits, turnDeadlineAt }: ChatSupervisionOptions) => {
+  const reviewMs = limits.reviewMs ?? limits.requestMs;
+  if (![limits.totalMs, limits.classificationMs, limits.requestMs, reviewMs].every(value => Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647) ||
+      (turnDeadlineAt !== undefined && !Number.isFinite(turnDeadlineAt)) ||
       ![0, 1].includes(limits.transientRetries)) throw new Error("Invalid chat supervision limits");
   const start = performance.now();
-  const turnEndsAt = start + limits.totalMs;
-  const deadline = AbortSignal.timeout(limits.totalMs);
+  const turnEndsAt = Math.min(start + limits.totalMs, turnDeadlineAt ?? Infinity);
+  const deadline = AbortSignal.timeout(Math.max(0, Math.ceil(turnEndsAt - start)));
   const turnExpired = () => deadline.aborted || performance.now() >= turnEndsAt;
   const cancellation = new AbortController();
   const signal = AbortSignal.any([deadline, cancellation.signal]);
@@ -78,7 +81,8 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
   let finishing = false;
 
   const stage = async <T>(name: Stage, work: (attemptSignal: AbortSignal) => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; failure: Hold }> => {
-    const stageMs = name === "classification" ? limits.classificationMs : limits.requestMs;
+    const stageMs = name === "classification" ? limits.classificationMs
+      : name === "safety_review" || name === "safety_recheck" ? reviewMs : limits.requestMs;
     const stageEndsAt = performance.now() + stageMs;
     const stageDeadline = AbortSignal.timeout(stageMs);
     const stageSignal = AbortSignal.any([signal, stageDeadline]);

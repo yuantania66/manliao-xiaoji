@@ -15,6 +15,7 @@ import {
 import { createChatReply } from "@/services/ai/chatOrchestrationService";
 import { isExecutionPublishable, toUserSafeExecutionStatus } from "@/services/ai/chatExecutionLifecycle";
 import { selectChatFailureSupport } from "@/services/ai/chatFailureSupport";
+import { startChatSupervisionPreview } from "@/services/ai/chatSupervisionPreview";
 import { AiConversationMessage, AiJudgeResult } from "@/services/ai/types";
 
 type GuestRateLimitRecord = {
@@ -163,6 +164,7 @@ export async function POST(request: NextRequest) {
 
     const executeReply = async (conversationId: string, retrying: boolean, legacyIp?: string) => {
       const createdAt = new Date().toISOString();
+      const preview = managed ? startChatSupervisionPreview() : undefined;
       const reply = await createChatReply({
         conversationId,
         currentTurnId: turnId,
@@ -170,6 +172,7 @@ export async function POST(request: NextRequest) {
         userMessage: content,
         recentMessages,
         includeDebugTrace,
+        supervision: preview?.options,
       });
       if (legacyIp !== undefined) incrementGuestIpUsage(legacyIp);
       const publicationOnly = Boolean(reply.execution.publication);

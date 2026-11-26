@@ -6,7 +6,8 @@ import { extractCommittedAssistantMoveEnvelope } from "@/conversation-os";
 import { hashToken } from "@/lib/auth";
 import { terminalChatSupportRow, terminalChatSupportVisibility } from "@/lib/chat-terminal-support";
 import { prisma } from "@/lib/prisma";
-import { presentTerminalChatSupport, recoveryApologyMessageSelect } from "@/services/ai/chatReplyService";
+import { presentRecoveryApology, presentTerminalChatSupport, recoveryApologyMessageSelect } from "@/services/ai/chatReplyService";
+import { chatPreviewWaitMs } from "@/services/ai/chatSupervisionPreview";
 import { ensureProactiveChatGreeting } from "@/services/chat/proactiveGreetingService";
 
 type ChatPageProps = {
@@ -99,6 +100,7 @@ const loadInitialChat = async (requestedSessionId?: string): Promise<InitialChat
           interactionMoveEnvelope: extractCommittedAssistantMoveEnvelope(
             item.aiGeneration?.executionTrace
           ),
+          ...presentRecoveryApology(item),
           ...support,
         }];
       }),
@@ -112,5 +114,5 @@ export default async function ChatPage({ searchParams }: ChatPageProps) {
   const params = await searchParams;
   const initialChat = await loadInitialChat(params?.sessionId);
 
-  return <ChatClient initialChat={initialChat} />;
+  return <ChatClient initialChat={initialChat} replyWaitMs={chatPreviewWaitMs()} />;
 }

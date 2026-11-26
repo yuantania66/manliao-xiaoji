@@ -1,6 +1,8 @@
 const { request } = require("../utils/request");
 const { guestRequest, createGuestTurnId } = require("../utils/guest-session");
 
+const CHAT_REPLY_WAIT_MS = 22000;
+
 const listSessions = () => request({ url: "/api/chat/sessions?pageSize=20" });
 
 const createSession = () =>
@@ -15,16 +17,17 @@ const listMessages = (sessionId, { historyOnly = false, turnId = "" } = {}) =>
     url: `/api/chat/sessions/${sessionId}/messages?pageSize=50${historyOnly ? "&historyOnly=1" : ""}${turnId ? `&turnId=${encodeURIComponent(turnId)}` : ""}`
   });
 
-const sendMessage = (sessionId, content, turnId) =>
+const sendMessage = (sessionId, content, turnId, timeout = CHAT_REPLY_WAIT_MS) =>
   request({
     url: `/api/chat/sessions/${sessionId}/messages`,
     method: "POST",
-    timeout: 60000, // This response waits for the reviewed reply to be committed.
+    timeout,
     data: { content, turnId }
   });
 
-const sendGuestMessage = ({ content, turnId, recentMessages, retryOfAttempt, authority, isCurrent }) =>
-  guestRequest("/api/chat/guest", { content, turnId, recentMessages, retryOfAttempt }, authority, isCurrent);
+const sendGuestMessage = ({ content, turnId, recentMessages, retryOfAttempt, authority, isCurrent,
+  deadline = Date.now() + CHAT_REPLY_WAIT_MS }) =>
+  guestRequest("/api/chat/guest", { content, turnId, recentMessages, retryOfAttempt }, authority, isCurrent, deadline);
 
 const getGuestGreeting = ({ kind = "initial", recentMessages = [], recentGreetings = [],
   turnId = createGuestTurnId(), retryOfAttempt, authority, isCurrent } = {}) =>
@@ -36,6 +39,7 @@ const searchMessages = (query) =>
   });
 
 module.exports = {
+  CHAT_REPLY_WAIT_MS,
   listSessions,
   createSession,
   listMessages,

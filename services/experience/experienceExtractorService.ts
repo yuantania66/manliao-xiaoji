@@ -14,6 +14,7 @@ import {
 } from "./experienceExtractorPrompt";
 
 type ExtractExperienceInput = {
+  signal?: AbortSignal;
   userId: string;
   sessionId: string;
   messageId: string;
@@ -216,15 +217,18 @@ const callExtractorModel = async ({
   content,
   messageDate,
   existingEventTitles,
+  signal,
 }: {
   content: string;
   messageDate: string;
   existingEventTitles: string[];
+  signal?: AbortSignal;
 }) => {
   const response = await callModel({
     model: process.env.AI_EXTRACTOR_MODEL?.trim() || process.env.AI_MAIN_MODEL?.trim() || getDefaultAiModel(),
     messages: buildExperienceExtractorPrompt({ content, messageDate, existingEventTitles }),
     temperature: 0.2,
+    signal,
   });
 
   return parseExtractionJson(response.text);
@@ -466,11 +470,12 @@ export const extractExperienceFromChatMessage = async (input: ExtractExperienceI
   });
 
   let extraction: ExperienceExtractionPayload | null = null;
-  if (!LOW_INFORMATION_PATTERN.test(input.content.trim())) {
+  if (!input.signal?.aborted && !LOW_INFORMATION_PATTERN.test(input.content.trim())) {
     extraction = await callExtractorModel({
       content: input.content,
       messageDate,
       existingEventTitles: existingEvents.map((event) => event.title),
+      signal: input.signal,
     }).catch(() => null);
   }
 

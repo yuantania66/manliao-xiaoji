@@ -16,7 +16,7 @@ import { CalendarDays, Search } from "lucide-react";
 
 import type { CommittedAssistantMoveEnvelopeV1 } from "@/conversation-os";
 import { apiRequest, ClientApiError } from "@/lib/client-api";
-import { clearAuth, getStoredAuth, saveAuth } from "@/lib/client-auth";
+import { clearAuth, getAuthToken, getStoredAuth, saveAuth } from "@/lib/client-auth";
 import { createClientTurnId } from "@/lib/client-turn-id";
 import {
   advanceChatSessionAuthority,
@@ -45,6 +45,7 @@ type Message = {
   role: "user" | "assistant" | "system";
   text: string;
   createdAt: string;
+  recoveryApology?: true;
   supportFromAssistant?: true;
   promptVersion?: string | null;
   interactionMoveEnvelope?: CommittedAssistantMoveEnvelopeV1 | null;
@@ -70,12 +71,14 @@ type AsyncTurnCompletionPath =
   | "guest-submit-success"
   | "guest-submit-transport"
   | "auth-submit-failure"
+  | "auth-submit-lookup"
   | "auth-submit-success"
   | "auth-submit-transport"
   | "guest-retry-failure"
   | "guest-retry-success"
   | "guest-retry-transport"
   | "auth-retry-failure"
+  | "auth-retry-lookup"
   | "auth-retry-success"
   | "auth-retry-transport";
 
@@ -288,6 +291,7 @@ type ChatMessageResponse = {
   role: "user" | "assistant" | "system";
   content: string;
   createdAt?: string;
+  recoveryApology?: true;
   supportFromAssistant?: true;
   promptVersion?: string | null;
   interactionMoveEnvelope?: CommittedAssistantMoveEnvelopeV1 | null;
@@ -301,6 +305,16 @@ type ChatMessagesListResponse = {
   hasMore: boolean;
   nextCursor: string | null;
   greetingStatus?: ExecutionSystemStatus | null;
+};
+
+type StoredTurnResponse = {
+  turnResult?: {
+    status: "committed" | "failed" | "unresolved" | "not_found";
+    turnId: string;
+    userMessage: ChatMessageResponse | null;
+    assistantMessage: ChatMessageResponse | null;
+    systemMessage: ChatMessageResponse | null;
+  } | null;
 };
 
 type CachedChat = {
@@ -317,6 +331,7 @@ type GuestAiUsage = {
 };
 
 export type InitialChatData = CachedChat | null;
+type ChatClientProps = { initialChat: InitialChatData; replyWaitMs?: number };
 
 const CHAT_CACHE_PREFIX = "xinqingChatCache";
 const GUEST_MODE_KEY = "xinqingGuestMode";
@@ -336,6 +351,36 @@ const TYPEWRITER_DELAY_MIN_MS = 110;
 const TYPEWRITER_DELAY_MAX_MS = 220;
 const GUEST_OPEN_GREETING_DEDUPE_KEY = "xinqingGuestOpenGreetingAt";
 const OPEN_GREETING_DEDUPE_MS = 2 * 1000;
+const UNCONFIRMED_TURN_MESSAGE = "发送状态暂时无法确认。";
+
+const unconfirmedTurn = (
+  inputText: string,
+  isGuest: boolean,
+  authority: ChatTurnResultAuthority,
+): TurnScopedExecutionStatus => ({
+  type: "system_status",
+  code: "SEND_STATUS_UNKNOWN",
+  message: UNCONFIRMED_TURN_MESSAGE,
+  retryable: false,
+  turnId: authority.turnId,
+  inputText,
+  isGuest,
+  authority,
+});
+
+const createReplyWait = (waitMs?: number) => {
+  if (!waitMs) return null;
+  const deadline = performance.now() + waitMs;
+  const signal = AbortSignal.timeout(waitMs);
+  return { signal, expired: () => signal.aborted || performance.now() >= deadline };
+};
+
+const assertReplyInTime = (wait: ReturnType<typeof createReplyWait>) => {
+  if (wait?.expired()) throw new ClientApiError(UNCONFIRMED_TURN_MESSAGE, 0, "REPLY_WAIT_TIMEOUT");
+};
+
+const isUnconfirmedReply = (wait: ReturnType<typeof createReplyWait>, error: unknown) =>
+  Boolean(wait && (wait.expired() || (error instanceof ClientApiError && (error.status === 0 || error.status >= 500))));
 
 const sleep = (delay: number) =>
   new Promise((resolve) => window.setTimeout(resolve, delay));
@@ -385,7 +430,7 @@ const formatMessageDate = (value: string) =>
   }).format(new Date(value));
 
 const shouldShowMessageTime = (message: Message, previous?: Message) => {
-  if (!previous || message.supportFromAssistant) return true;
+  if (!previous || message.supportFromAssistant || message.recoveryApology) return true;
   return (
     new Date(message.createdAt).getTime() - new Date(previous.createdAt).getTime() >
     5 * 60 * 1000
@@ -475,6 +520,12 @@ const toSupportMessage = (item?: ChatMessageResponse): Message | null =>
     ? { id: item.id, role: "system", text: item.content, createdAt: item.createdAt, supportFromAssistant: true }
     : null;
 
+const recoveryApologyFromResponse = (item: ChatMessageResponse): Pick<Message, "recoveryApology"> =>
+  item.role === "assistant" && item.recoveryApology === true &&
+    typeof item.createdAt === "string" && Number.isFinite(Date.parse(item.createdAt))
+    ? { recoveryApology: true }
+    : {};
+
 const toMessages = (items: ChatMessageResponse[]): Message[] =>
   items.flatMap((item): Message[] => {
     if (item.role !== "user" && item.role !== "assistant") {
@@ -486,6 +537,7 @@ const toMessages = (items: ChatMessageResponse[]): Message[] =>
       role: item.role,
       text: item.content,
       createdAt: item.createdAt ?? new Date().toISOString(),
+      ...recoveryApologyFromResponse(item),
       promptVersion: item.promptVersion,
       interactionMoveEnvelope: item.interactionMoveEnvelope,
     }];
@@ -694,7 +746,7 @@ const incrementGuestAiUsage = () => {
   return Math.max(GUEST_AI_DAILY_LIMIT - next.count, 0);
 };
 
-function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
+function ChatContent({ initialChat, replyWaitMs }: ChatClientProps) {
   const searchParams = useSearchParams();
   const date = searchParams.get("date");
   const requestedSessionId = searchParams.get("sessionId");
@@ -1107,6 +1159,34 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
       resolve();
     });
 
+  const confirmStoredTurn = async (
+    authority: ChatTurnResultAuthority,
+    isCurrent: () => boolean,
+  ) => {
+    if (!isCurrent()) return false;
+    const { sessionId, turnId } = authority;
+    const snapshot = await apiRequest<StoredTurnResponse>(
+      `/api/chat/sessions/${sessionId}/messages?historyOnly=1&turnId=${encodeURIComponent(turnId)}`,
+      { cache: "no-store", signal: AbortSignal.timeout(5_000) },
+    ).catch(() => null);
+    const turn = snapshot?.turnResult;
+    if (!isCurrent() || turn?.turnId !== turnId || turn.userMessage?.id !== turnId || turn.userMessage.role !== "user") {
+      return false;
+    }
+    const assistant = turn.status === "committed" && turn.assistantMessage?.role === "assistant" ? turn.assistantMessage : null;
+    const support = turn.status === "failed" ? toSupportMessage(turn.systemMessage ?? undefined) : null;
+    const reply = assistant ? toMessages([assistant])[0] : support;
+    if (!reply) return false;
+    const recovered = [...toMessages([turn.userMessage]), reply];
+    setMessages((current) => {
+      if (!isCurrent() || !current.some((message) => message.id === turnId)) return current;
+      return current.filter((message) => message.id !== reply.id).flatMap((message) =>
+        message.id === turnId ? recovered : [message]
+      );
+    });
+    return true;
+  };
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const text = input.trim();
@@ -1119,6 +1199,8 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
       return;
     }
 
+    const wait = createReplyWait(replyWaitMs);
+    const submitToken = wait ? getAuthToken() : null;
     const optimisticId = createClientTurnId();
     const submittedAuthority = submitChatTurnAuthority(
       sessionContextRef.current.authority,
@@ -1127,11 +1209,17 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
     sessionContextRef.current.authority = submittedAuthority.state;
     const resultAuthority = submittedAuthority.result;
     const isCurrentSessionResult = () =>
-      canApplyChatSessionResult({
+      (!wait || getAuthToken() === submitToken) && canApplyChatSessionResult({
         current: sessionContextRef.current.authority,
         result: resultAuthority,
       });
-    const pendingAssistantId = `typing-${Date.now()}`;
+    const pendingAssistantId = `typing-${optimisticId}`;
+    const clearStalePending = () => {
+      if (wait && !isCurrentSessionResult()) {
+        setMessages((current) => current.filter((message) => message.id !== pendingAssistantId && message.id !== optimisticId));
+        setTypingMessageIds((current) => current.filter((id) => id !== pendingAssistantId));
+      }
+    };
     const now = new Date().toISOString();
     const userMessage: Message = { id: optimisticId, role: "user", text, createdAt: now };
     shouldAutoScrollToBottomRef.current = true;
@@ -1152,11 +1240,15 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         );
         setMessages((current) => {
           const next = current.map((message) =>
-            message.id === pendingAssistantId ? { ...assistantMessage, text: "" } : message
+            message.id === pendingAssistantId ? { ...assistantMessage, text: wait ? assistantMessage.text : "" } : message
           );
           writeGuestMessages(next);
           return next;
         });
+        if (wait) {
+          setTypingMessageIds((current) => current.filter((id) => id !== assistantMessage.id));
+          return;
+        }
         await revealAssistantReply(assistantMessage.id, assistantMessage.text);
         setMessages((current) => {
           writeGuestMessages(current);
@@ -1190,6 +1282,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         }>("/api/chat/guest", {
           method: "POST",
           auth: false,
+          signal: wait?.signal,
           body: {
             content: text,
             turnId: optimisticId,
@@ -1204,6 +1297,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
             })),
           },
         });
+        assertReplyInTime(wait);
         if (!showAiDebugTrace) {
           incrementGuestAiUsage();
         }
@@ -1235,22 +1329,31 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
           role: "assistant",
           text: data.assistantMessage.content,
           createdAt: data.assistantMessage.createdAt ?? new Date().toISOString(),
+          ...recoveryApologyFromResponse(data.assistantMessage),
           promptVersion: data.assistantMessage.promptVersion,
           interactionMoveEnvelope: data.assistantMessage.interactionMoveEnvelope,
           debugTrace: data.debugTrace,
         });
       } catch (error) {
+        const unconfirmed = isUnconfirmedReply(wait, error);
+        if (wait && !isCurrentSessionResult()) return;
         if (isCurrentSessionResult()) {
-          setMessages((current) =>
-            current.filter(
-              (message) => message.id !== pendingAssistantId && message.id !== optimisticId
-            )
-          );
+          setMessages((current) => {
+            const next = current.filter((message) =>
+              message.id !== pendingAssistantId && (unconfirmed || message.id !== optimisticId)
+            );
+            if (unconfirmed) writeGuestMessages(next);
+            return next;
+          });
           setTypingMessageIds((current) => current.filter((id) => id !== pendingAssistantId));
         }
         applyTurnCompletionResult("guest-submit-transport", resultAuthority, {
-          errorMessage: getErrorMessage(error),
+          ...(unconfirmed
+            ? { executionStatus: unconfirmedTurn(text, true, resultAuthority) }
+            : { errorMessage: getErrorMessage(error) }),
         });
+      } finally {
+        clearStalePending();
       }
       return;
     }
@@ -1265,8 +1368,10 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         debugTrace?: AiDebugTrace;
       }>(`/api/chat/sessions/${sessionId}/messages`, {
         method: "POST",
+        signal: wait?.signal,
         body: { content: text, turnId: optimisticId, debugTrace: showAiDebugTrace },
       });
+      assertReplyInTime(wait);
       if (!isCurrentSessionResult()) return;
       if (data.status === "failed" || !data.assistantMessage) {
         const support = toSupportMessage(data.systemMessage);
@@ -1296,9 +1401,10 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         executionStatus: null,
       });
       const committedAssistantMessage = data.assistantMessage;
-      setTypingMessageIds((current) =>
-        current.filter((id) => id !== pendingAssistantId).concat(committedAssistantMessage.id)
-      );
+      setTypingMessageIds((current) => {
+        const next = current.filter((id) => id !== pendingAssistantId);
+        return wait ? next : next.concat(committedAssistantMessage.id);
+      });
       setMessages((current) => [
         ...current.filter(
           (message) => message.id !== optimisticId && message.id !== pendingAssistantId
@@ -1313,19 +1419,24 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         {
           id: committedAssistantMessage.id,
           role: "assistant",
-          text: "",
+          text: wait ? committedAssistantMessage.content : "",
           createdAt: committedAssistantMessage.createdAt ?? new Date().toISOString(),
+          ...recoveryApologyFromResponse(committedAssistantMessage),
           promptVersion: committedAssistantMessage.promptVersion,
           interactionMoveEnvelope: committedAssistantMessage.interactionMoveEnvelope,
           debugTrace: data.debugTrace,
         },
       ]);
-      await revealAssistantReply(committedAssistantMessage.id, committedAssistantMessage.content);
+      if (!wait) await revealAssistantReply(committedAssistantMessage.id, committedAssistantMessage.content);
       if (!isCurrentSessionResult()) return;
       const refreshed = await apiRequest<ChatMessagesListResponse>(
-        `/api/chat/sessions/${sessionId}/messages?pageSize=50`
-      );
-      if (!isCurrentSessionResult()) return;
+        `/api/chat/sessions/${sessionId}/messages?pageSize=50${wait ? "&historyOnly=1" : ""}`,
+        { signal: wait?.signal },
+      ).catch((error: unknown) => {
+        if (!wait) throw error;
+        return null;
+      });
+      if (!refreshed || !isCurrentSessionResult()) return;
       writeChatCache({
         sessionId,
         messages: toMessages(refreshed.items),
@@ -1333,17 +1444,24 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         nextCursor: refreshed.nextCursor,
       });
     } catch (error) {
+      const unconfirmed = isUnconfirmedReply(wait, error);
+      if (wait && !isCurrentSessionResult()) return;
       if (isCurrentSessionResult()) {
         setMessages((current) =>
-          current.filter(
-            (message) => message.id !== pendingAssistantId && message.id !== optimisticId
-          )
+          current.filter((message) => message.id !== pendingAssistantId && (unconfirmed || message.id !== optimisticId))
         );
         setTypingMessageIds((current) => current.filter((id) => id !== pendingAssistantId));
       }
       applyTurnCompletionResult("auth-submit-transport", resultAuthority, {
-        errorMessage: getErrorMessage(error),
+        ...(unconfirmed
+          ? { executionStatus: unconfirmedTurn(text, false, resultAuthority) }
+          : { errorMessage: getErrorMessage(error) }),
       });
+      if (unconfirmed && await confirmStoredTurn(resultAuthority, isCurrentSessionResult)) {
+        applyTurnCompletionResult("auth-submit-lookup", resultAuthority, { executionStatus: null });
+      }
+    } finally {
+      clearStalePending();
     }
   };
 
@@ -1375,9 +1493,11 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
     }
     const pending = executionStatus;
     if (!pending?.retryable || !sessionId) return;
+    const wait = createReplyWait(replyWaitMs);
+    const retryToken = wait ? getAuthToken() : null;
     const resultAuthority = pending.authority;
     const isCurrentSessionResult = () =>
-      canApplyChatSessionResult({
+      (!wait || getAuthToken() === retryToken) && canApplyChatSessionResult({
         current: sessionContextRef.current.authority,
         result: resultAuthority,
       });
@@ -1400,6 +1520,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         }>("/api/chat/guest", {
           method: "POST",
           auth: false,
+          signal: wait?.signal,
           body: {
             content: pending.inputText,
             turnId: pending.turnId,
@@ -1418,6 +1539,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
               })),
           },
         });
+        assertReplyInTime(wait);
         if (!showAiDebugTrace) incrementGuestAiUsage();
         if (!isCurrentSessionResult()) return;
         if (data.status === "failed" || !data.assistantMessage) {
@@ -1446,8 +1568,9 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         const assistant: Message = {
           id: data.assistantMessage.id,
           role: "assistant",
-          text: "",
+          text: wait ? data.assistantMessage.content : "",
           createdAt: data.assistantMessage.createdAt ?? new Date().toISOString(),
+          ...recoveryApologyFromResponse(data.assistantMessage),
           promptVersion: data.assistantMessage.promptVersion,
           interactionMoveEnvelope: data.assistantMessage.interactionMoveEnvelope,
           debugTrace: data.debugTrace,
@@ -1457,6 +1580,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
           writeGuestMessages(next);
           return next;
         });
+        if (wait) return;
         await revealAssistantReply(assistant.id, data.assistantMessage.content);
         setMessages((current) => {
           writeGuestMessages(current);
@@ -1473,8 +1597,10 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         debugTrace?: AiDebugTrace;
       }>(`/api/chat/sessions/${sessionId}/messages`, {
         method: "POST",
+        signal: wait?.signal,
         body: { retryTurnId: pending.turnId, debugTrace: showAiDebugTrace },
       });
+      assertReplyInTime(wait);
       if (!isCurrentSessionResult()) return;
       if (data.status === "failed" || !data.assistantMessage) {
         const support = toSupportMessage(data.systemMessage);
@@ -1496,23 +1622,29 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
       const assistant: Message = {
         id: data.assistantMessage.id,
         role: "assistant",
-        text: "",
+        text: wait ? data.assistantMessage.content : "",
         createdAt: data.assistantMessage.createdAt ?? new Date().toISOString(),
+        ...recoveryApologyFromResponse(data.assistantMessage),
         promptVersion: data.assistantMessage.promptVersion,
         interactionMoveEnvelope: data.assistantMessage.interactionMoveEnvelope,
         debugTrace: data.debugTrace,
       };
       setMessages((current) => [...current, assistant]);
-      await revealAssistantReply(assistant.id, data.assistantMessage.content);
+      if (!wait) await revealAssistantReply(assistant.id, data.assistantMessage.content);
     } catch (error) {
+      if (wait && !isCurrentSessionResult()) return;
+      const unconfirmed = isUnconfirmedReply(wait, error);
       const completion = {
-        executionStatus: pending,
-        errorMessage: getErrorMessage(error),
+        executionStatus: unconfirmed ? unconfirmedTurn(pending.inputText, pending.isGuest, resultAuthority) : pending,
+        errorMessage: unconfirmed ? "" : getErrorMessage(error),
       };
       if (pending.isGuest) {
         applyTurnCompletionResult("guest-retry-transport", resultAuthority, completion);
       } else {
         applyTurnCompletionResult("auth-retry-transport", resultAuthority, completion);
+        if (unconfirmed && await confirmStoredTurn(resultAuthority, isCurrentSessionResult)) {
+          applyTurnCompletionResult("auth-retry-lookup", resultAuthority, { executionStatus: null });
+        }
       }
     }
   };
@@ -1655,6 +1787,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
                       : `mr-auto max-w-[306px] rounded-[18px] bg-[var(--card-warm)] px-3.5 py-3 text-[13px] leading-[22px] text-[var(--body)]${message.supportFromAssistant ? " whitespace-pre-wrap break-words" : ""}`
                   }
                 >
+                  {message.recoveryApology && message.text ? <div>对不起，刚才回晚了。</div> : null}
                   {message.text}
                 </div>
                 {showAiDebugTrace && message.role === "assistant" && message.debugTrace ? (
@@ -1729,10 +1862,10 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
   );
 }
 
-export default function ChatClient({ initialChat }: { initialChat: InitialChatData }) {
+export default function ChatClient(props: ChatClientProps) {
   return (
     <Suspense fallback={null}>
-      <ChatContent initialChat={initialChat} />
+      <ChatContent {...props} />
     </Suspense>
   );
 }

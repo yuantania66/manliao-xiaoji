@@ -20,11 +20,11 @@ const readHandle = () => {
   return validHandle(handle) ? handle : null;
 };
 
-const transport = (method, path, data, credential) => new Promise((resolve, reject) => {
+const transport = (method, path, data, credential, timeout = API_TIMEOUT) => new Promise((resolve, reject) => {
   const base = getApiBaseUrl();
   if (!base) return reject(new Error("请先配置 API 地址"));
   wx.request({
-    url: `${base}${path}`, method, data, timeout: API_TIMEOUT,
+    url: `${base}${path}`, method, data, timeout,
     header: { "content-type": "application/json", "x-guest-transport": "mini",
       ...(credential ? { "x-guest-credential": credential } : {}) },
     success(response) {
@@ -91,8 +91,11 @@ const ensureGuestSession = async (authority = captureGuestAuthority()) => {
 };
 // A request marker only; never an identity or credential.
 const createGuestTurnId = () => `mini-guest-${Date.now()}-${++turnSequence}-${Math.random().toString(16).slice(2)}`;
-const guestRequest = async (path, input, authority = captureGuestAuthority(), isCurrent = () => true) => {
+const guestRequest = async (path, input, authority = captureGuestAuthority(), isCurrent = () => true, deadline) => {
+  const remainingWait = () => deadline === undefined ? API_TIMEOUT : deadline - Date.now();
+  const waitExpired = () => guestError("发送状态暂时无法确认，请稍后再试。", "GUEST_EXECUTION_UNKNOWN");
   if (!isCurrent()) throw staleError();
+  if (remainingWait() <= 0) throw waitExpired();
   const { retryOfAttempt, ...generationInput } = input;
   if (!generationInput.turnId) throw new Error("缺少请求标识");
   const key = `${path}:${generationInput.turnId}`;
@@ -111,8 +114,10 @@ const guestRequest = async (path, input, authority = captureGuestAuthority(), is
   Object.assign(authority, record.authority);
   const execute = () => {
     if (!isCurrent() || !isCurrentGuestAuthority(record.authority)) throw staleError();
+    const timeout = remainingWait();
+    if (timeout <= 0) throw waitExpired();
     return transport("POST", path, { ...record.payload, conversationId: current.conversationId,
-      ...(retryOfAttempt === undefined ? {} : { retryOfAttempt }) }, current.credential);
+      ...(retryOfAttempt === undefined ? {} : { retryOfAttempt }) }, current.credential, timeout);
   };
   const alreadyStarted = record.started;
   record.started = true;
@@ -121,6 +126,7 @@ const guestRequest = async (path, input, authority = captureGuestAuthority(), is
   try { result = await execute(); } catch (error) {
     if (!isCurrent() || !isCurrentGuestAuthority(record.authority)) throw staleError();
     if (alreadyStarted || retryOfAttempt !== undefined || error.statusCode !== 401 || error.details?.reason !== "GUEST_SESSION_INVALID") throw error;
+    if (remainingWait() <= 0) throw waitExpired();
     // Only a definite pre-model rejection may bootstrap once. Unknown failures never replay.
     invalidateGuestSession();
     record.authority = captureGuestAuthority();
@@ -130,6 +136,7 @@ const guestRequest = async (path, input, authority = captureGuestAuthority(), is
     result = await execute();
   }
   if (!isCurrentGuestAuthority(record.authority)) throw staleError();
+  if (remainingWait() <= 0) throw waitExpired();
   if (Number.isInteger(result.guestAttempt)) record.attempt = result.guestAttempt;
   return result;
 };

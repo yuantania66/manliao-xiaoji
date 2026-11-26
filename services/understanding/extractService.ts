@@ -316,6 +316,7 @@ export const extractUnderstandingFromMessage = async ({
   content,
   createdAt,
   recentMessages,
+  signal,
 }: {
   userId: string;
   sourceType: UnderstandingSourceTypeValue;
@@ -323,6 +324,7 @@ export const extractUnderstandingFromMessage = async ({
   content: string;
   createdAt: Date;
   recentMessages?: AiConversationMessage[];
+  signal?: AbortSignal;
 }): Promise<UnderstandingExtraction> => {
   let extraction: UnderstandingExtraction | null = null;
 
@@ -335,6 +337,7 @@ export const extractUnderstandingFromMessage = async ({
         recentContext: formatRecentContext(recentMessages),
       }),
       temperature: 0.1,
+      signal,
     });
     extraction = parseUnderstandingExtraction(response.text);
   } catch (error) {

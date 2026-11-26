@@ -219,7 +219,7 @@ const timedOutReview = async () => {
   const publication = start({
     classify: async () => danger,
     review: async (_input, _risk, _body, signal) => { reviewSignal = signal; return review.promise; },
-  }, { requestMs: 35 });
+  }, { requestMs: 1_000, reviewMs: 35 });
   const result = await publication.finish(async () => generation(draftText));
   assertWithheld(result, "timeout");
   assert.equal(result.publication.failure?.stage, "safety_review");

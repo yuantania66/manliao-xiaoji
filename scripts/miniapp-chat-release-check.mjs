@@ -48,6 +48,7 @@ layout.getSafeLayout = () => ({
   bottomSafe: 0
 });
 const api = require("../miniprogram-project/api/chat.js");
+const realGuestSend = api.sendGuestMessage;
 let listSessionsImpl = async () => ({ items: [] });
 let createSessionImpl = async () => ({ id: "session-created" });
 let listMessagesImpl = async () => ({ items: [] });
@@ -486,6 +487,145 @@ auth.saveAuth({ token: "fixture-different-auth", user: { id: "different-user" },
 resolveStaleRead(staleAccountResult);
 await staleRead;
 assert.equal(staleAccountPage.data.messages.some((item) => item.role === "assistant" || item.showRecoveryApology), false);
+
+const originalSetTimeout = global.setTimeout;
+const originalClearTimeout = global.clearTimeout;
+const apiConfig = require("../miniprogram-project/config/api.js");
+const originalPinnedPreview = apiConfig.isPinnedStagingPreview;
+const originalAccountInfo = wx.getAccountInfoSync;
+const originalRequest = wx.request;
+const waitTimers = new Map();
+let now = chatOpenedAt;
+let timerId = 0;
+const advance = async (duration) => {
+  now += duration;
+  for (const [id, timer] of waitTimers) {
+    if (timer.at > now) continue;
+    waitTimers.delete(id);
+    timer.callback();
+  }
+  await tick();
+};
+
+try {
+  global.Date = class extends originalDate {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  };
+  global.setTimeout = (callback, delay) => {
+    waitTimers.set(++timerId, { callback, at: now + delay });
+    return timerId;
+  };
+  global.clearTimeout = (id) => waitTimers.delete(id);
+
+  let resolveSessionList;
+  listSessionsImpl = () => new Promise((resolve) => { resolveSessionList = resolve; });
+  let deadlineSends = 0;
+  let deadlineTurnId;
+  let resolveLateSend;
+  sendMessageImpl = (_session, _content, turnId, timeout) => {
+    deadlineSends += 1;
+    deadlineTurnId = turnId;
+    assert.equal(timeout, 18000, "Session lookup consumes the same send window");
+    return new Promise((resolve) => { resolveLateSend = resolve; });
+  };
+  const deadlinePage = createPage();
+  deadlinePage.sendRemoteMessage("合成的超时消息");
+  await advance(0);
+  await advance(4000);
+  resolveSessionList({ items: [{ id: "deadline-session" }] });
+  await tick();
+  await advance(17999);
+  assert.equal(deadlinePage.data.isSending, true);
+  await advance(1);
+  assert.equal(deadlinePage.data.isSending, false);
+  assert.equal(deadlinePage.data.isTyping, false);
+  assert.equal(deadlinePage.data.hasPendingTurn, true);
+  assert.match(deadlinePage.data.replyStatusText, /发送状态暂时无法确认/);
+  assert.deepEqual(deadlinePage.data.messages.map(({ role }) => role), ["user"]);
+  resolveLateSend({ status: "failed", userMessage: { id: deadlineTurnId }, systemStatus: { message: "过期的回包" } });
+  await tick();
+  assert.equal(deadlinePage.data.hasPendingTurn, true, "A late POST cannot clear the pending turn");
+  listMessagesImpl = async (sessionId, options) => {
+    assert.equal(sessionId, "deadline-session");
+    assert.deepEqual(options, { historyOnly: true, turnId: deadlineTurnId });
+    return { items: [], turnResult: {
+      ...settledTurn, turnId: deadlineTurnId,
+      userMessage: { ...settledTurn.userMessage, id: deadlineTurnId }
+    } };
+  };
+  await deadlinePage.reconcilePendingTurn();
+  assert.equal(deadlinePage.data.hasPendingTurn, false);
+  assert.equal(deadlinePage.data.messages.at(-1).createdAt, retryCompletedAt);
+  assert.equal(deadlineSends, 1, "Recovering the result only reads the exact turn");
+
+  const bootstrapTimeoutPage = createPage();
+  bootstrapTimeoutPage.sendRemoteMessage("超时前还没发出去");
+  await advance(0);
+  await advance(22000);
+  assert.equal(bootstrapTimeoutPage.data.isSending, false);
+  assert.equal(bootstrapTimeoutPage.data.hasPendingTurn, false);
+  assert.equal(bootstrapTimeoutPage.data.input, "超时前还没发出去");
+  resolveSessionList({ items: [{ id: "late-session" }] });
+  await tick();
+  assert.equal(deadlineSends, 1, "A late session lookup cannot start another POST");
+
+  const nearDeadlinePage = createPage();
+  nearDeadlinePage.animateAssistantMessage = definition.animateAssistantMessage;
+  nearDeadlinePage.data.sessionId = "near-deadline";
+  let resolveNearDeadline;
+  let nearDeadlineTurnId;
+  sendMessageImpl = (_session, _content, turnId) => {
+    nearDeadlineTurnId = turnId;
+    return new Promise((resolve) => { resolveNearDeadline = resolve; });
+  };
+  nearDeadlinePage.sendRemoteMessage("测试");
+  await advance(0);
+  await advance(21990);
+  const completedText = "这是一条已经完整返回的合成回复。".repeat(4);
+  resolveNearDeadline({ status: "committed", userMessage: { id: nearDeadlineTurnId, content: "测试", createdAt: firstSentAt },
+    assistantMessage: { ...savedAssistantReply, content: completedText } });
+  await tick();
+  assert.equal(nearDeadlinePage.data.isSending, false, "Typing cannot extend the wait for an already committed reply");
+  assert.equal(nearDeadlinePage.data.messages.at(-1).text, completedText);
+
+  const guestRequests = [];
+  apiConfig.isPinnedStagingPreview = false; // Test the guest transport with no preview-only access guard.
+  wx.getAccountInfoSync = () => ({ miniProgram: { envVersion: "develop" } });
+  wx.request = (request) => guestRequests.push(request);
+  auth.enterGuest();
+  storedMessages = [];
+  sendGuestMessageImpl = realGuestSend;
+  const guestTimeoutPage = createPage();
+  guestTimeoutPage.sendLocalMessage("等待游客会话");
+  await advance(0);
+  assert.equal(guestRequests.length, 1);
+  assert.match(guestRequests[0].url, /\/api\/chat\/guest\/session$/);
+  assert.equal(guestRequests[0].timeout, 15000, "Guest session transport keeps its existing timeout");
+  await advance(10000);
+  guestRequests[0].success({ statusCode: 200, data: { ok: true, data: {
+    ownerId: "fixture-guest-owner", conversationId: "fixture-guest-conversation", credential: "synthetic", expiresAt: "2999-01-01T00:00:00.000Z"
+  } } });
+  await tick();
+  assert.equal(guestRequests.length, 2);
+  assert.match(guestRequests[1].url, /\/api\/chat\/guest$/);
+  assert.equal(guestRequests[1].timeout, 12000, "Guest POST uses the remaining time after bootstrap");
+  await advance(12000);
+  assert.equal(guestTimeoutPage.data.isSending, false);
+  assert.equal(guestTimeoutPage.data.isTyping, false);
+  assert.match(guestTimeoutPage.data.replyStatusText, /你刚才写的话还在，发送结果暂时无法确认/);
+  assert.deepEqual(storedMessages.map(({ role }) => role), ["user"], "Transport timeout is not terminal support");
+  guestRequests[1].fail();
+  await tick();
+  assert.equal(guestRequests.length, 2, "An ambiguous guest send is not replayed");
+} finally {
+  global.Date = originalDate;
+  global.setTimeout = originalSetTimeout;
+  global.clearTimeout = originalClearTimeout;
+  apiConfig.isPinnedStagingPreview = originalPinnedPreview;
+  wx.getAccountInfoSync = originalAccountInfo;
+  wx.request = originalRequest;
+}
 
 const chatWxml = readFileSync("miniprogram-project/pages/chat/chat.wxml", "utf8");
 assert.match(chatWxml, /show-scrollbar="\{\{messages\.length > 0\}\}"/);
