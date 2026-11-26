@@ -23,6 +23,7 @@
 }
 
 .avatar-image { display: block; }
+.guest-illustrated-avatar { border-radius: 0; background: transparent; }
 .profile-editor-layer {
   position: fixed;
   inset: 0;

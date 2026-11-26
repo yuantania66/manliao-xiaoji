@@ -14,7 +14,7 @@
     <view class="profile-top">
     <view class="avatar-garden">
     <image wx:if="{{avatarPreview}}" class="avatar avatar-image" src="{{avatarPreview}}" mode="aspectFill" />
-    <image wx:elif="{{!isLoggedIn && guestAvatarPath}}" class="avatar avatar-image" src="{{guestAvatarPath}}" mode="aspectFill" />
+    <image wx:elif="{{!isLoggedIn && guestAvatarPath}}" class="avatar avatar-image guest-illustrated-avatar" src="{{guestAvatarPath}}" mode="aspectFill" />
     <view wx:else class="avatar" style="background: {{guestAvatarStyle}}">{{guestInitial}}</view>
       <view wx:if="{{isLoggedIn && growthReady}}" class="growth-plant" style="background-image: {{plantBackground}};" aria-hidden="true"></view>
       <view wx:if="{{isLoggedIn && growthReady && newestLeafBackground}}" class="growth-plant newest-leaf" style="background-image: {{newestLeafBackground}}; transform-origin: {{newestLeafOrigin}};" aria-hidden="true"></view>
