@@ -65,7 +65,7 @@ assert(
     (chatSupervision.match(/\binvoke\s*\(/g) ?? []).length === 2 &&
     chatSupervision.includes('parseRisk(await invoke("classify", { contextPack }, signal)') &&
     chatSupervision.includes('if (checkedRisk.route === "ordinary" || !nonempty(reply))') &&
-    chatSupervision.includes('parseReview(await invoke("review", { contextPack, reply }, signal)') &&
+    chatSupervision.includes('parseReview(await invoke("review", { contextPack, reply, ...(verifiedResource ? { verifiedResource } : {}) }, signal)') &&
     !/\b(?:createResponsePlan|generateChatReply|prisma)\b/u.test(chatSupervision),
   "Supervision classifies the input and reviews a nonordinary draft through Qwen without taking over Planning, Surface or persistence."
 );
