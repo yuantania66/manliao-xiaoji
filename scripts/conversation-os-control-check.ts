@@ -122,7 +122,7 @@ assert(mixedNeed.responsePlan.responseActions.includes("answer_directly"));
 assert(mixedNeed.responsePlan.responseActions.includes("offer_emotional_support"));
 assert.equal(mixedNeed.clinicalCalls, 1);
 
-const stopping = ["算了，不想说了", "别问了", "让我安静一会儿", "我先不聊了"];
+const stopping = ["算了，不想说了", "先不说了", "让我安静一会儿", "我先不聊了"];
 for (const input of stopping) {
   const result = build(input, assistantInvite);
   assert.equal(result.context.interaction.stopIntent, true, input);

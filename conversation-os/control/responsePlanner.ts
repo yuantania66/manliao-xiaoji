@@ -478,6 +478,7 @@ export const createResponsePlan = ({
   clinicalAdviceProvider: ClinicalAdviceProvider;
   recoveryDirective?: ResponsePlanRecoveryDirective | null;
 }): ResponsePlan => {
+  const questionsDeclined = context.responsePreferences?.questionBoundary?.permission === "forbid";
   const lastAssistantTurn = [...context.adjacentTurns]
     .reverse()
     .find((turn) => turn.role === "assistant");
@@ -564,6 +565,12 @@ export const createResponsePlan = ({
       )
     );
     if (actions.length === 0) actions = ["acknowledge_without_psychologizing"];
+  }
+  if (questionsDeclined) {
+    actions = actions.filter((action) =>
+      action !== "invite_low_pressure_calibration" && action !== "take_light_topic_initiative"
+    );
+    if (actions.length === 0 && !interactionMoveHandoffPlan) actions = ["acknowledge_without_psychologizing"];
   }
   const repairsAssistant = hasActivity(dialogueState, "repairing_common_ground");
   const clinicalNeed = repairsAssistant
@@ -674,7 +681,16 @@ export const createResponsePlan = ({
     action === "continue_established_thread" ||
     action === "offer_neutral_conversation_entry"
   );
-  const questionMode = interactionMoveHandoffPlan
+  const offerExpressionEntry = context.responsePreferences?.offersExpressionEntry &&
+    !questionsDeclined && !context.safety.triggered && !interpretation.interaction.stopIntent &&
+    !dialogueState.openObligations.length && !repairsAssistant && !interpretation.repairSignal &&
+    actions.length > 0 && actions.every((action) =>
+      action === "acknowledge_without_psychologizing" || action === "offer_emotional_support" ||
+      action === "respond_to_proactive_greeting"
+    ) && !interpretation.interaction.evidence.some((item) => item.includes("assistant turns contain repeated questions"));
+  const questionMode = questionsDeclined || offerExpressionEntry
+    ? "none"
+    : interactionMoveHandoffPlan
     ? interactionMoveHandoffPlan.questionPolicy === "none"
       ? "none"
       : "optional_after_answer"
@@ -787,7 +803,11 @@ export const createResponsePlan = ({
     ordinaryPosture,
     questionPolicy: {
       mode: questionMode,
-      reason: interactionMoveHandoffPlan?.questionPolicy === "none"
+      reason: questionsDeclined
+        ? "The user explicitly declined questions."
+        : offerExpressionEntry
+          ? "Support the user's stated wish to continue in statement form."
+          : interactionMoveHandoffPlan?.questionPolicy === "none"
         ? "The active interaction-move handoff requires no follow-up question."
         : interactionMoveHandoffPlan?.questionPolicy === "optional_after_completion"
           ? interactionMoveHandoffPlan.requiredFunction === "complete_reciprocal_contact"
@@ -834,6 +854,9 @@ export const createResponsePlan = ({
       "Realize only propositions and actions present in this ResponsePlan.",
       "Do not promote hypotheses into common ground.",
       "Do not restate propositions rejected by the user.",
+      ...(offerExpressionEntry ? [
+        "Offer one optional, statement-form expression entry after acknowledging what the User shared. Stay in their current material and serve the selected support function. Make room to express only a small, unfinished part and leave the choice with the User, without asking or requiring a reply.",
+      ] : []),
     ],
     lengthGuidance: simpleDirectAnswer
       ? "Usually one concise sentence; at most two."

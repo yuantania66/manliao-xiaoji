@@ -38,14 +38,6 @@ const boundaryFromExplicitText = ({
       evidence: ["The current user turn explicitly rejects analysis or interpretation."],
     });
   }
-  if (/(?:不要|别|不想|不用).{0,6}(?:问|提问|追问)/u.test(text)) {
-    boundaries.push({
-      kind: "no_questions",
-      sourceTurnId,
-      text,
-      evidence: ["The current user turn explicitly rejects questions."],
-    });
-  }
   return boundaries;
 };
 
@@ -59,6 +51,15 @@ const buildUserBoundaries = ({
   const text = normalize(context.currentUserMessage);
   const hasPriorAssistantTurn = context.adjacentTurns.some((turn) => turn.role === "assistant");
   const boundaries = boundaryFromExplicitText({ text, sourceTurnId: context.currentTurnId });
+  const questionBoundary = context.responsePreferences?.questionBoundary;
+  if (questionBoundary?.permission === "forbid" && questionBoundary.sourceTurnId === context.currentTurnId) {
+    boundaries.push({
+      kind: "no_questions",
+      sourceTurnId: questionBoundary.sourceTurnId,
+      text: questionBoundary.text,
+      evidence: [questionBoundary.text],
+    });
+  }
   if (context.interaction.stopIntent) {
     boundaries.push({
       kind: context.interaction.engagement === "stop_requested" ? "stop" : "pause",

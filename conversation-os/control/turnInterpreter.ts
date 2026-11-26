@@ -11,6 +11,7 @@ import type {
   TurnStateUpdate,
 } from "./types";
 import { projectUserMoveRelation } from "./interactionMoveHandoff";
+import { containsNonCurrentBoundaryCue } from "./turnMeaningEvidence";
 
 const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
 
@@ -704,8 +705,14 @@ export const mergeModelInterpretation = (
   model: Partial<TurnInterpretation> | null,
   context?: ConversationControlContext
 ): TurnInterpretation => {
+  const questionBoundary = context?.responsePreferences?.questionBoundary;
+  const currentQuestionRefusal = questionBoundary?.permission === "forbid" &&
+    questionBoundary.sourceTurnId === context?.currentTurnId;
+  const unsupportedModelPause = !deterministic.interaction.stopIntent && Boolean(context &&
+    (currentQuestionRefusal || containsNonCurrentBoundaryCue(context.currentUserMessage)));
   const deterministicBoundaryOwnsPrimary = Boolean(
     deterministic.directQuestions.length ||
+    unsupportedModelPause ||
     deterministic.interaction.stopIntent ||
     deterministic.repairSignal ||
     deterministic.interaction.contentAvailability === "no_topic" ||
@@ -721,13 +728,16 @@ export const mergeModelInterpretation = (
     ? model.secondarySignals
         .filter(isDialogueAct)
         .filter((act) => act !== "correct_assistant" || modelConfidence >= 0.93)
+        .filter((act) => !unsupportedModelPause || (act !== "request_pause" && act !== "end_conversation"))
     : [];
   const primaryDialogueAct = deterministicBoundaryOwnsPrimary
     ? deterministic.primaryDialogueAct
     : isDialogueAct(model?.primaryDialogueAct) && modelCorrectionIsHighConfidence
       ? model.primaryDialogueAct
       : deterministic.primaryDialogueAct;
-  const acceptedModelCandidates = modelRelationCandidates(model, context);
+  const acceptedModelCandidates = modelRelationCandidates(model, context).filter(
+    (candidate) => !unsupportedModelPause || candidate.relation !== "requests_pause"
+  );
   const claimAnswerBindingFailed = rejectedCommittedClaimAnswerBinding({
     model,
     context,

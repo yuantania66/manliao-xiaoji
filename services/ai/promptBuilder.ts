@@ -166,6 +166,7 @@ const scopeHistoryForResponsePlan = ({
 const handoffSurfaceConstraintsFor = (responsePlan: ResponsePlan) => {
   const handoff = responsePlan.interactionMoveHandoffPlan;
   if (!handoff) return [];
+  const questionsAllowed = handoff.questionPolicy !== "none" && responsePlan.questionPolicy.mode !== "none";
   const common = [
     "Treat interactionMoveHandoffPlan as a required semantic function, not a label to repeat.",
     "Do not print or self-report planId, relation names, function names, completion intent, evidence offsets, or validation claims.",
@@ -175,8 +176,10 @@ const handoffSurfaceConstraintsFor = (responsePlan: ResponsePlan) => {
     complete_reciprocal_contact: [
       "这是语义组合算法，不是可见回复文案：源 Assistant 开场与当前 User reciprocal move 已经建立双方接触，当前用户的问候在这个交接中已经完成，Surface 不再对它作表层回应。",
       "可见回复必须把对话推进到寒暄之后：第一个且主要动作应是简短的陈述式过渡，预设交流已经开始，而不是再次建立、确认、提供或索取接触。",
-      responsePlan.responseActions.length === 0
+      responsePlan.responseActions.length === 0 && questionsAllowed
         ? "本轮 responseActions 为 none：完成上述 reciprocal 过渡后可以自然结束，也可以只问一个低压力的话题选择问题（例如询问用户今天想聊什么）；不得替用户指定话题、连续提问或要求解释，也不得表示在线、可用或愿意倾听。"
+        : responsePlan.responseActions.length === 0
+          ? "完成上述陈述式过渡即可。不要提问、邀请用户选择话题或要求回应。"
         : "先完成上述 reciprocal 陈述式过渡，再实现计划中仍然存在且有独立支持的 responseActions。",
       "这些句子只约束语义组合；不得复制、翻译、机械改写或向用户暴露本说明，尤其不得把接触已建立、交流已开始或正在过渡作为对用户的解释或自我报告。",
       "Do not replace that function with another greeting, receipt, echo, Assistant-presence confirmation, availability statement, or generic open door.",
@@ -201,7 +204,7 @@ const handoffSurfaceConstraintsFor = (responsePlan: ResponsePlan) => {
       "Preserve uncertainty and provide only ordinary low-burden handling; do not claim or imply handoff completion.",
     ],
   };
-  const questionConstraint = handoff.questionPolicy === "none"
+  const questionConstraint = !questionsAllowed
     ? ["Do not semantically ask, request, invite, or otherwise seek another User response, whether or not punctuation is used."]
     : [
         "A maximum of one follow-up question is optional only after the required positive function is fully realized.",
@@ -476,7 +479,7 @@ const surfaceConstraintsFor = (responsePlan: ResponsePlan) => {
     }
   }
   if (responsePlan.questionPolicy.mode === "none") {
-    constraints.push("Do not ask a question or append an interview-style follow-up.");
+    constraints.push("Do not ask a question or append an interview-style follow-up. Do not solicit an answer indirectly without a question mark.");
   } else if (responsePlan.questionPolicy.mode === "optional_after_answer") {
     constraints.push("If you ask a follow-up, ask at most one question and keep it specific to the current user message.");
   }

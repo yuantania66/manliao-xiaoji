@@ -341,6 +341,10 @@ export type ConversationControlContext = {
   evidenceSignals: {
     explicitAdviceRequest: boolean;
   };
+  readonly responsePreferences?: Readonly<{
+    questionBoundary: Readonly<{ permission: "allow" | "forbid"; sourceTurnId: string; text: string }> | null;
+    offersExpressionEntry: boolean;
+  }>;
   repairSignal: boolean;
   correction: CorrectionSignal | null;
   grounding: AssistantGrounding;

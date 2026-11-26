@@ -62,7 +62,7 @@ const noTopicResults = noTopicCases.map((input) => {
 
 assert.equal(noTopicResults[1].interaction.affect, "neutral_or_light", "A light cue is supporting tone evidence, not sadness.");
 
-const stopCases = ["算了，不想说了", "别问了", "让我安静一会儿", "我先不聊了"];
+const stopCases = ["算了，不想说了", "先不说了", "让我安静一会儿", "我先不聊了"];
 const stopResults = stopCases.map((input) => {
   const result = buildDecision(input, assistantInvite);
   assert.equal(result.context.signals.interaction.stopIntent, true, `${input}: explicit stop must be preserved.`);
@@ -122,7 +122,7 @@ const counterExamples = [
   { input: "我有点累", history: [], expectedGoal: "reflect", expectedStop: false },
   { input: "嗯", history: [], expectedGoal: "clarify", expectedStop: false },
   { input: "1", history: [], expectedGoal: "clarify", expectedStop: false },
-  { input: "别问了，我真的累", history: [], expectedGoal: "hold_space", expectedStop: true },
+  { input: "先不说了，我真的累", history: [], expectedGoal: "hold_space", expectedStop: true },
   { input: "谢谢", history: [], expectedGoal: "reflect", expectedStop: false },
   { input: "没话题，你来问吧", history: priorPauseHistory, expectedGoal: "help_continue_expression", expectedStop: false },
 ];

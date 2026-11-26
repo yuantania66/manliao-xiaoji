@@ -1046,7 +1046,7 @@ assert(!replanFirstContactProbe({
 }).responseActions.includes("establish_assistant_identity"));
 
 const firstContactPause = build({
-  userMessage: "先别问了",
+  userMessage: "我先不说了",
   recentMessages: [{
     id: firstGreetingEnvelope.assistantMoveId,
     role: "assistant",
@@ -1078,7 +1078,7 @@ const identityWithoutExactAffirm = build({
 assert(!identityWithoutExactAffirm.responsePlan.responseActions.includes("establish_assistant_identity"));
 
 const identityThenPause = build({
-  userMessage: "先别问了",
+  userMessage: "我先不说了",
   recentMessages: identityContinuation.context.adjacentTurns.map((turn) => ({
     ...turn,
     role: turn.role,

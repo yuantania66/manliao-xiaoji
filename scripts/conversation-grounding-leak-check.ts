@@ -74,7 +74,7 @@ for (const [index, userMessage] of noTopicCases.entries()) {
   assert.deepEqual(result.responsePlan.requiredDisclosure, [], userMessage);
 }
 
-const stopCases = ["算了，不想说了", "别问了", "让我安静一会儿", "我先不聊了"];
+const stopCases = ["算了，不想说了", "先不说了", "让我安静一会儿", "我先不聊了"];
 for (const [index, userMessage] of stopCases.entries()) {
   const result = buildControl({ userMessage, currentTurnId: `stop-${index + 1}` });
   assert.equal(result.context.interaction.stopIntent, true, userMessage);

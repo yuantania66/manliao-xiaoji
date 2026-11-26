@@ -216,7 +216,7 @@ const run = async () => {
   assert(directAnswer.responseActions.includes("answer_directly"));
   assert.equal(handoffAction(directAnswer), undefined);
 
-  const pause = build({ userMessage: "先别问了" }).responsePlan;
+  const pause = build({ userMessage: "我先不说了" }).responsePlan;
   assert.deepEqual(pause.responseActions, ["respect_pause"]);
   assert.equal(pause.questionPolicy.mode, "none");
 

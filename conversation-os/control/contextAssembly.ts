@@ -8,6 +8,7 @@ import {
   retainCommittedAssistantMoveEnvelope,
 } from "./interactionMoveHandoff";
 import { detectAssistantCorrection, isAssistantRepairSignal } from "./repairSignal";
+import { collectResponsePreferences } from "./turnMeaningEvidence";
 import type { ConversationControlContext, EpisodeMemoryCandidate } from "./types";
 
 export const assembleConversationControlContext = ({
@@ -51,9 +52,11 @@ export const assembleConversationControlContext = ({
   const activeFrame = inspectActiveAnswerFrame({ userTurn: userMessage, recentMessages });
   const correction = detectAssistantCorrection({ text: userMessage, adjacentTurns });
 
+  const resolvedTurnId = currentTurnId ?? `${conversationId}:turn-${recentMessages.length + 1}`;
+
   return {
     conversationId,
-    currentTurnId: currentTurnId ?? `${conversationId}:turn-${recentMessages.length + 1}`,
+    currentTurnId: resolvedTurnId,
     currentUserMessage: userMessage,
     adjacentTurns,
     interactionMoveHandoffEnvelopePresent,
@@ -65,6 +68,7 @@ export const assembleConversationControlContext = ({
       compatible: activeFrame.compatible,
     },
     interaction: conversationState.interaction,
+    responsePreferences: collectResponsePreferences({ adjacentTurns, currentTurnId: resolvedTurnId, currentUserMessage: userMessage }),
     evidenceSignals: {
       explicitAdviceRequest: conversationState.signals.explicitAdviceRequest,
     },

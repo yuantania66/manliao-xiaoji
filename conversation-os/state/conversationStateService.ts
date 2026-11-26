@@ -1,3 +1,4 @@
+import { hasOwnClosingSignal, isExplicitAdviceRequest } from "../control/turnMeaningEvidence";
 import type {
   AffectEvidenceCategory,
   AffectEvidenceObject,
@@ -10,12 +11,6 @@ import type {
 
 const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
 const normalizeColloquialSemantics = (value: string) => normalize(value).replace(/啥/gu, "什么");
-
-const ADVICE_REQUEST_PATTERN =
-  /给我.*建议|给点建议|一些建议|有.*建议|需要.*建议|帮我.*(想|看看|处理|解决|判断|决定|理一下|捋一下)|怎么办|怎么做|该怎么|我该|能不能.*建议|可以.*建议|接下来.*(做|办)|下一步|怎么开口|该不该/;
-
-const CLOSING_PATTERN =
-  /今天先聊到这里|先聊到这里|先不说了|不想说了|不说了|不聊了|我先不聊了|别问了|让我(?:安静|静静)(?:一会儿|一下|会)?|暂停|先这样|就这样吧|稍后再聊|回头再说|下次再说|今天就到这|先到这|到这里吧|结束吧/;
 
 const DISCLOSURE_PATTERN =
   /今天|昨天|刚刚|后来|然后|因为|领导|妈妈|朋友|同事|项目|工作|关系|感觉|觉得|难受|委屈|焦虑|压力|累|害怕|生气|梦到|身体|胸口|胃|睡不着/;
@@ -204,10 +199,10 @@ const deriveInteractionSignals = ({
   const previousUserMessage = getLastMessage(recentMessages, "user");
   const respondedToAssistant = recentMessages.at(-1)?.role === "assistant";
   const noTopic = isNoTopicMessage(semanticText);
-  const explicitStop = CLOSING_PATTERN.test(text);
+  const explicitStop = hasOwnClosingSignal(currentUserMessage);
   const explicitReopen = EXPLICIT_REOPEN_PATTERN.test(text);
   const priorPauseStillActive =
-    Boolean(previousUserMessage && CLOSING_PATTERN.test(previousUserMessage)) && !explicitReopen;
+    Boolean(previousUserMessage && hasOwnClosingSignal(previousUserMessage)) && !explicitReopen;
   const immediateAssistantInvited = Boolean(
     previousAssistantMessage && ASSISTANT_SHARING_INVITATION_PATTERN.test(previousAssistantMessage)
   );
@@ -273,10 +268,10 @@ export const determineConversationState = ({
   const text = normalize(currentUserMessage);
   const turnCount = recentMessages.length + 1;
   const previousAssistantReply = hasPreviousAssistantReply(recentMessages);
-  const explicitAdviceRequest = ADVICE_REQUEST_PATTERN.test(text);
-  const explicitClosingSignal = CLOSING_PATTERN.test(text);
+  const explicitAdviceRequest = isExplicitAdviceRequest(text);
   const sustainedUserDisclosure = hasSustainedUserDisclosure(text, recentMessages);
   const interaction = deriveInteractionSignals({ currentUserMessage, recentMessages });
+  const explicitClosingSignal = interaction.engagement === "stop_requested";
   const signals = {
     turnCount,
     hasPreviousAssistantReply: previousAssistantReply,
