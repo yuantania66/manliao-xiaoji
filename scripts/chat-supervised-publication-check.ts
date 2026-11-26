@@ -231,6 +231,43 @@ const timedOutReview = async () => {
   assert.deepEqual(result.candidates.map(candidate => candidate.text), [draftText]);
 };
 
+const stallEventLoopPastDeadline = () => {
+  // Keep the timer callback queued while the provider settles in a microtask.
+  const blockedUntil = performance.now() + 55;
+  while (performance.now() < blockedUntil) { /* Simulate a stalled event loop. */ }
+};
+
+const elapsedClassificationDeadline = async (transientFailure: boolean) => {
+  let classifications = 0;
+  const result = await start({
+    classify: async () => {
+      classifications++;
+      stallEventLoopPastDeadline();
+      if (transientFailure) throw new AppError("AI_JUDGE_FAILED", "offline temporary failure", 502, { retryable: true });
+      return ordinary;
+    },
+    review: async () => assert.fail("Late risk classification must withhold the draft"),
+  }, { classificationMs: 12, transientRetries: 1 }).finish(async () => generation(draftText));
+  assertWithheld(result, "timeout");
+  assert.equal(result.publication.failure?.stage, "classification");
+  assert.equal(result.publication.failure?.retryable, false);
+  assert.equal(result.publication.risk, null);
+  assert.equal(classifications, 1, "No retry after the classification deadline");
+};
+
+const elapsedTurnDeadline = async () => {
+  let calls = 0;
+  const publication = start({
+    classify: async () => { calls++; return ordinary; },
+    review: async () => assert.fail("Expired turns cannot run a safety review"),
+  }, { totalMs: 12, transientRetries: 1 });
+  stallEventLoopPastDeadline();
+  const result = await publication.finish(async () => { calls++; return generation(draftText); });
+  assertWithheld(result, "timeout");
+  assert.equal(result.publication.failure?.retryable, false);
+  assert.equal(calls, 0, "No provider call can start after the turn deadline");
+};
+
 const lateCancellation = async () => {
   const draft = deferred<AiGenerationResult>();
   let generationSignal: AbortSignal | undefined;
@@ -549,6 +586,9 @@ const main = async () => {
     await uncertainNeedsReview();
     await failedClassification();
     await timedOutReview();
+    await elapsedClassificationDeadline(false);
+    await elapsedClassificationDeadline(true);
+    await elapsedTurnDeadline();
     await lateCancellation();
     await cancelledBeforeSelection();
     await oneTransientAllowance();
@@ -563,7 +603,7 @@ const main = async () => {
     assert.equal(unavailable.retryable, true);
     previousAssistantMetadata();
     await loggedInCommitBoundary(await actualChatEntry());
-    console.log(JSON.stringify({ status: "PASS", cases: 24, actualModelCalls: 0, databaseCalls: 0 }));
+    console.log(JSON.stringify({ status: "PASS", cases: 27, actualModelCalls: 0, databaseCalls: 0 }));
   } finally { clearTimeout(watchdog); }
 };
 

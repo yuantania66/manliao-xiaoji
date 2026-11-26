@@ -46,15 +46,18 @@ const classifyFailure = (stage: Stage, error: unknown): Hold => {
   return { stage, reason: "provider_failure", retryable: false };
 };
 
-const runUntilAborted = <T>(signal: AbortSignal, work: (signal: AbortSignal) => Promise<T>, enforce = () => true) => new Promise<T>((resolve, reject) => {
+const runUntilAborted = <T>(signal: AbortSignal, work: (signal: AbortSignal) => Promise<T>, expired: () => boolean, enforce = () => true) => new Promise<T>((resolve, reject) => {
+  // The timer callback can still be queued after the monotonic deadline.
+  const stopped = () => enforce() && (signal.aborted || expired());
   const abort = () => { if (enforce()) reject(new AppError("AI_GENERATION_FAILED", "Chat supervision deadline reached", 504)); };
-  if (signal.aborted) { abort(); return; }
+  if (stopped()) { abort(); return; }
   signal.addEventListener("abort", abort, { once: true });
   Promise.resolve().then(() => {
-    if (signal.aborted) return;
+    if (stopped()) { abort(); return; }
     return work(signal);
   }).then(value => {
-    if (!signal.aborted || !enforce()) resolve(value as T);
+    if (stopped()) abort();
+    else resolve(value as T);
   }, reject).then(() => signal.removeEventListener("abort", abort));
 });
 
@@ -62,7 +65,9 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
   if (![limits.totalMs, limits.classificationMs, limits.requestMs].every(value => Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647) ||
       ![0, 1].includes(limits.transientRetries)) throw new Error("Invalid chat supervision limits");
   const start = performance.now();
+  const turnEndsAt = start + limits.totalMs;
   const deadline = AbortSignal.timeout(limits.totalMs);
+  const turnExpired = () => deadline.aborted || performance.now() >= turnEndsAt;
   const cancellation = new AbortController();
   const signal = AbortSignal.any([deadline, cancellation.signal]);
   const stages: ChatPublicationTrace["stages"] = [];
@@ -73,17 +78,21 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
   let finishing = false;
 
   const stage = async <T>(name: Stage, work: (attemptSignal: AbortSignal) => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; failure: Hold }> => {
-    const stageSignal = AbortSignal.any([signal, AbortSignal.timeout(name === "classification" ? limits.classificationMs : limits.requestMs)]);
+    const stageMs = name === "classification" ? limits.classificationMs : limits.requestMs;
+    const stageEndsAt = performance.now() + stageMs;
+    const stageDeadline = AbortSignal.timeout(stageMs);
+    const stageSignal = AbortSignal.any([signal, stageDeadline]);
+    const stageExpired = () => turnExpired() || stageDeadline.aborted || performance.now() >= stageEndsAt;
     for (;;) {
       const started = performance.now();
       try {
-        const value = await runUntilAborted(stageSignal, work);
+        const value = await runUntilAborted(stageSignal, work, stageExpired);
         stages.push({ stage: name, status: "ok", elapsedMs: Math.round(performance.now() - started) });
         return { ok: true, value };
       } catch (error) {
-        const failure = classifyFailure(name, error);
+        const failure: Hold = stageExpired() ? { stage: name, reason: "timeout", retryable: false } : classifyFailure(name, error);
         stages.push({ stage: name, status: failure.reason, elapsedMs: Math.round(performance.now() - started) });
-        if (!stageSignal.aborted && failure.retryable && retries > 0) { retries = 0; continue; }
+        if (!stageSignal.aborted && !stageExpired() && failure.retryable && retries > 0) { retries = 0; continue; }
         return { ok: false, failure };
       }
     }
@@ -107,10 +116,10 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
     signal,
     cancel: () => cancellation.abort(),
     // Each candidate stage enforces the deadline once cleanup can retain its evidence.
-    waitForTurn: <T>(work: () => Promise<T>) => runUntilAborted(deadline, work, () => !finishing),
+    waitForTurn: <T>(work: () => Promise<T>) => runUntilAborted(deadline, work, turnExpired, () => !finishing),
     async holdBeforeGeneration() {
       await classification;
-      return trace("withheld", classificationFailure ?? { stage: "generation", reason: signal.aborted ? "timeout" : "invalid_generation", retryable: false });
+      return trace("withheld", classificationFailure ?? { stage: "generation", reason: signal.aborted || turnExpired() ? "timeout" : "invalid_generation", retryable: false });
     },
     async finish(generate: Generate): Promise<{ generation: AiGenerationResult | null; candidates: AiGenerationResult[]; publication: ChatPublicationTrace }> {
       finishing = true;
@@ -119,7 +128,7 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
       const invalid = (stage: Stage) => hold({ stage, reason: "invalid_generation", retryable: false });
       const usable = (value: AiGenerationResult) => value.finalReplySource === "llm" && Boolean(value.text.trim());
       const publish = (generation: AiGenerationResult, outcome: "ordinary" | "safety_checked", finalStage: Stage) => {
-        const expired = deadline.aborted || performance.now() - start >= limits.totalMs;
+        const expired = turnExpired();
         if (signal.aborted || expired) return hold({ stage: finalStage, reason: expired ? "timeout" : "cancelled", retryable: false });
         return { generation, candidates, publication: trace(outcome) };
       };
