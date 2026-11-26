@@ -40,6 +40,10 @@ const meWxml = readFileSync(new URL("../miniprogram-project/pages/me/me.wxml", i
 const settingsWxml = readFileSync(new URL("../miniprogram-project/pages/settings/settings.wxml", import.meta.url), "utf8");
 const privacyWxml = readFileSync(new URL("../miniprogram-project/pages/privacy/privacy.wxml", import.meta.url), "utf8");
 const authWxml = readFileSync(new URL("../miniprogram-project/pages/auth/auth.wxml", import.meta.url), "utf8");
+const authWxss = readFileSync(new URL("../miniprogram-project/pages/auth/auth.wxss", import.meta.url), "utf8");
+const guestAvatarRule = authWxss.match(/\.guest-identity-sheet\s+\.guest-avatar-choice\s*\{([^}]+)\}/u)?.[1] ?? "";
+assert.match(guestAvatarRule, /\bwidth:\s*auto\s*;/u, "Guest avatar must override the WeChat v2 native button width");
+assert.match(guestAvatarRule, /\bmargin:\s*0\s*;/u, "Guest avatar must override the native auto margins to align with the nickname");
 const choiceMarkup = authWxml.split('class="sheet choice-sheet"')[1]?.split('class="sheet wechat-phone-sheet"')[0];
 assert.ok(choiceMarkup);
 assert.match(choiceMarkup, /bindtap="loginWechat"[^>]*>微信登录/u);
