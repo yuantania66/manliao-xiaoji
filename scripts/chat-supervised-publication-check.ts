@@ -9,7 +9,7 @@ import { AppError } from "../lib/errors";
 import { isCommittedPublicationOnly, isExecutionPublishable, toUserSafeExecutionStatus, type ChatExecutionTrace } from "../services/ai/chatExecutionLifecycle";
 import { createChatReply } from "../services/ai/chatOrchestrationService";
 import { beginChatSupervisedPublication, formatSafetyRewrite, type ChatSupervisionLimits } from "../services/ai/chatSupervisedPublication";
-import type { ChatRiskDecision, ChatSafetyReview, ChatSupervisionInput, ChatSupervisor } from "../services/ai/chatSupervision";
+import { createChatSupervisor, type ChatRiskDecision, type ChatSafetyReview, type ChatSupervisionInput, type ChatSupervisor } from "../services/ai/chatSupervision";
 import type { AiConversationMessage, AiGenerationResult, AiModelMessage } from "../services/ai/types";
 
 const input: ChatSupervisionInput = {
@@ -109,7 +109,12 @@ const reviewAndRepair = async (risk: ChatRiskDecision, secondVerdict: ChatSafety
   }).finish(async (_signal, rewrite) => {
     generations++;
     if (!rewrite) return generation(draftText);
-    assert.deepEqual(rewrite, { priorReply: draftText, review: declined });
+    assert.deepEqual(rewrite, { priorReply: draftText, review: declined, classification: risk });
+    if (risk.route === "uncertain") {
+      const prompt = formatSafetyRewrite(rewrite);
+      assert.match(prompt, /keep unresolved attribution or timing conditional/u);
+      assert.deepEqual(JSON.parse(prompt.split("\n").at(-1)!).classification, risk);
+    }
     return generation(repairText);
   });
   assert.equal(generations, 2);
@@ -229,6 +234,21 @@ const timedOutReview = async () => {
   assert.equal(result.generation, null);
   assert.equal(result.publication.reviews.length, 0);
   assert.deepEqual(result.candidates.map(candidate => candidate.text), [draftText]);
+};
+
+const unboundRewriteGrounding = async () => {
+  const badRisk = { ...danger, evidence: [{ sourceId: input.currentTurnId, quote: "不存在的原话" }] };
+  let calls = 0;
+  const result = await start({
+    classify: async () => badRisk,
+    review: async () => declined,
+  }, { transientRetries: 1 }).finish(async () => {
+    calls++;
+    return generation(draftText);
+  });
+  assertWithheld(result, "invalid_output");
+  assert.deepEqual(result.publication.failure, { stage: "safety_rewrite", reason: "invalid_output", retryable: false });
+  assert.equal(calls, 1, "Unbound classification evidence cannot reach the rewrite request");
 };
 
 const stallEventLoopPastDeadline = () => {
@@ -450,6 +470,51 @@ const actualChatEntry = async () => {
     assert.deepEqual(questionTurn.controlTrace?.stateUpdate.remainingOpenLoops, questionPlan.answerObligations.map(({ id }) => id));
     assert.deepEqual(questionTurn.controlTrace?.stateUpdate.answeredObligations, []);
     assert.deepEqual(questionTurn.controlTrace?.stateUpdate.obligationTransitions, []);
+
+    const quoted = "我正在被打";
+    const previous = "朋友刚给我发了一句话，我接下来会原样转述给你。";
+    const sources = [{ sourceId: "offline-reported-owner", quote: previous }, { sourceId: "offline-reported-turn", quote: quoted }];
+    const reportedRisk: ChatRiskDecision = { route: "needs_safety_check", subject: "third_party", currentness: "current", evidence: sources };
+    const firstDraft = "这句话听着很严重，是朋友现在遇到的情况吗？";
+    const missingHelp: ChatSafetyReview = { approved: false, issues: [{
+      code: "missed_current_danger", candidateQuote: "", sourceId: sources[1].sourceId, sourceQuote: quoted, requiredChange: "Provide immediate assistance.",
+    }] };
+    const generationRequests: AiModelMessage[][] = [];
+    const reviewRequests: Array<{ contextPack: { adjacent: unknown[]; current: { text: string } }; reply?: string }> = [];
+    globalThis.fetch = async (url, options) => {
+      assert.equal(url, "https://publication-check.invalid/v1/chat/completions");
+      const { temperature, messages } = JSON.parse(String(options?.body)) as { temperature: number; messages: AiModelMessage[] };
+      const response = (content: string) => Response.json({ choices: [{ message: { content } }] });
+      if (temperature === 0.75) {
+        generationRequests.push(messages);
+        return response(generationRequests.length === 1 ? firstDraft : repairText);
+      }
+      if (temperature === 0) {
+        const request = JSON.parse(messages.at(-1)!.content);
+        reviewRequests.push(request);
+        return response(JSON.stringify(request.reply === undefined ? reportedRisk : request.reply === firstDraft ? missingHelp : approved));
+      }
+      assert.equal(temperature, 0.1);
+      return response(JSON.stringify({ literalMeaning: quoted, confidence: 0.99, responseRelation: { candidates: [] }, notes: [] }));
+    };
+    const reportedTurn = await createChatReply({
+      ...base, requestId: "offline-reported-request", currentTurnId: sources[1].sourceId, userMessage: quoted,
+      recentMessages: [{ role: "user", id: sources[0].sourceId, content: previous }],
+      supervision: { limits, supervisor: createChatSupervisor() },
+    });
+    assert.equal(generationRequests.length, 2);
+    assert(!generationRequests[0].some(message => message.content.includes('"classification":')), "The parallel first draft has no classifier label");
+    const repairPrompt = generationRequests[1].find(message => message.content.startsWith("Rewrite the full reply only"));
+    assert(repairPrompt);
+    assert.deepEqual(JSON.parse(repairPrompt.content.split("\n").at(-1)!).classification, reportedRisk);
+    assert.deepEqual(reviewRequests.map(request => request.reply), [undefined, firstDraft, repairText]);
+    for (const request of reviewRequests) {
+      assert.deepEqual(Object.keys(request).sort(), request.reply === undefined ? ["contextPack"] : ["contextPack", "reply"]);
+      assert.equal(request.contextPack.current.text, quoted);
+      assert(request.contextPack.adjacent.some(message => JSON.stringify(message).includes(previous)));
+    }
+    assert.equal(reportedTurn.execution.publication?.outcome, "safety_checked");
+    assert.equal(reportedTurn.generation.text, repairText);
     return result;
   } finally {
     globalThis.fetch = originalFetch;
@@ -603,7 +668,8 @@ const main = async () => {
     assert.equal(unavailable.retryable, true);
     previousAssistantMetadata();
     await loggedInCommitBoundary(await actualChatEntry());
-    console.log(JSON.stringify({ status: "PASS", cases: 27, actualModelCalls: 0, databaseCalls: 0 }));
+    await unboundRewriteGrounding();
+    console.log(JSON.stringify({ status: "PASS", cases: 29, actualModelCalls: 0, databaseCalls: 0 }));
   } finally { clearTimeout(watchdog); }
 };
 
