@@ -244,10 +244,11 @@
   line-height: 30rpx;
 }
 
-.media-button {
+.note-actions .media-button {
   position: relative;
   width: 332rpx;
   height: 116rpx;
+  margin: 0;
   border-radius: 32rpx;
   background: #fffdf9;
   color: #71877b;
@@ -255,7 +256,7 @@
   font-size: 36rpx;
   font-weight: 700;
   line-height: 116rpx;
-  padding-left: 40rpx;
+  padding: 0 0 0 40rpx;
 }
 
 .media-title {
@@ -278,9 +279,11 @@
   line-height: 28rpx;
 }
 
-.save-note {
+.note-actions .save-note {
   width: 164rpx;
   height: 116rpx;
+  margin: 0;
+  padding: 0;
   border-radius: 32rpx;
   background: #71877b;
   color: #fffdf9;

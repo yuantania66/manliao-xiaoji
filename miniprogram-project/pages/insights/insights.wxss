@@ -19,8 +19,10 @@
   line-height: 44rpx;
 }
 
-.auth-button {
-  margin-top: 56rpx;
+.page .auth-button {
+  width: 100%;
+  margin: 56rpx 0 0;
+  padding: 0;
 }
 
 .auth-secondary {
@@ -93,12 +95,13 @@
   line-height: 42rpx;
 }
 
-.observation-state button {
+.observation-state.error-card > button {
   width: auto;
   margin: 18rpx 0 0;
   padding: 0;
   background: transparent;
   color: #71877b;
+  text-align: left;
   font-size: 24rpx;
 }
 
@@ -136,6 +139,8 @@
   line-height: 38rpx;
 }
 
-.observation-withdraw {
-  margin-top: 32rpx;
+.page .observation-withdraw {
+  width: 100%;
+  margin: 32rpx 0 0;
+  padding: 0;
 }

@@ -8,7 +8,9 @@
   margin-top: 64rpx;
 }
 
-.type-row button {
+.page .type-row > button {
+  width: auto;
+  margin: 0;
   height: 68rpx;
   border-radius: 34rpx;
   background: #fffdf9;
@@ -18,9 +20,15 @@
   font-weight: 700;
 }
 
-.type-row .active {
+.page .type-row > .active {
   background: #71877b;
   color: #fffdf9;
+}
+
+.page > .primary-button {
+  width: 100%;
+  margin: 0;
+  padding: 0;
 }
 
 .feedback-input {

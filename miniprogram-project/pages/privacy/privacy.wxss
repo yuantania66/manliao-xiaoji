@@ -42,7 +42,9 @@
   margin-top: 16rpx;
 }
 
-.training-button {
-  margin-top: 24rpx;
+.training-consent .training-button {
+  width: 100%;
+  margin: 24rpx 0 0;
+  padding: 0;
   border: 2rpx solid #ddd5c9;
 }

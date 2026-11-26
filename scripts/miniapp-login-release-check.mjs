@@ -44,6 +44,12 @@ const authWxss = readFileSync(new URL("../miniprogram-project/pages/auth/auth.wx
 const guestAvatarRule = authWxss.match(/\.guest-identity-sheet\s+\.guest-avatar-choice\s*\{([^}]+)\}/u)?.[1] ?? "";
 assert.match(guestAvatarRule, /\bwidth:\s*auto\s*;/u, "Guest avatar must override the WeChat v2 native button width");
 assert.match(guestAvatarRule, /\bmargin:\s*0\s*;/u, "Guest avatar must override the native auto margins to align with the nickname");
+const guestReturnRule = authWxss.match(/\.guest-identity-sheet\s*>\s*\.text-action\s*\{([^}]+)\}/u)?.[1] ?? "";
+assert.match(guestReturnRule, /\bwidth:\s*100%\s*;/u, "Guest return must fill the sheet to stay centered under WeChat v2");
+const appWxss = readFileSync(new URL("../miniprogram-project/app.wxss", import.meta.url), "utf8");
+const tabRule = appWxss.match(/\.bottom-bar\s+\.bottom-item\s*\{([^}]+)\}/u)?.[1] ?? "";
+assert.match(tabRule, /\bwidth:\s*50%\s*;/u, "Each bottom tab must cover its half of the screen");
+assert.match(tabRule, /\bmargin:\s*0\s*;/u, "Native auto margins must not leave a gap between bottom tabs");
 const choiceMarkup = authWxml.split('class="sheet choice-sheet"')[1]?.split('class="sheet wechat-phone-sheet"')[0];
 assert.ok(choiceMarkup);
 assert.match(choiceMarkup, /bindtap="loginWechat"[^>]*>微信登录/u);

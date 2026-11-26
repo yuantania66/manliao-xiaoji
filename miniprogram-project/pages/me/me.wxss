@@ -112,9 +112,11 @@
 }
 
 .guest-login-link {
-  position: absolute;
-  right: 40rpx;
-  top: 94rpx;
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  margin-left: auto;
+  text-align: right;
   color: #71877b;
   font-size: 24rpx;
   font-weight: 700;

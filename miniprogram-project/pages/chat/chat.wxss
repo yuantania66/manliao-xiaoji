@@ -283,12 +283,14 @@
   font-size: 25rpx;
 }
 
-.chat-input button {
+.page .chat-input > button {
   position: absolute;
   right: 19rpx;
   top: 13rpx;
   width: 104rpx;
   height: 77rpx;
+  margin: 0;
+  padding: 0;
   border-radius: 31rpx;
   background: #71877b;
   color: #fffdf9;

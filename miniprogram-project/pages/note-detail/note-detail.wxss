@@ -66,7 +66,7 @@
 .edit-menu-item { padding: 22rpx 28rpx; color: #2d2926; font-size: 26rpx; }
 .edit-panel textarea { width: 100%; min-height: 220rpx; padding: 24rpx; border-radius: 24rpx; background: #fffdf9; font-size: 28rpx; line-height: 46rpx; }
 .edit-actions { display: flex; justify-content: flex-end; gap: 20rpx; margin-top: 20rpx; }
-.edit-actions button { padding: 18rpx 26rpx; border-radius: 22rpx; background: #e8f0ea; color: #2d2926; }
+.edit-panel .edit-actions > button { width: auto; margin: 0; padding: 18rpx 26rpx; border-radius: 22rpx; background: #e8f0ea; color: #2d2926; }
 .edit-error { margin-top: 16rpx; color: #9f6b61; font-size: 24rpx; }
 
 .delete-icon {
