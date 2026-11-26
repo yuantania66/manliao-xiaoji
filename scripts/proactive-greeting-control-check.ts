@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
 
 import {
   buildProactiveGreetingAssistantMoveEnvelope,
@@ -738,24 +740,50 @@ assert(guestClientSource.includes("attempt < 2"));
 assert(guestClientSource.includes("greetingFailed: true"));
 assert(guestClientSource.includes("欢迎语暂时没生成，可以直接发消息或刷新重试。"));
 assert(guestClientSource.includes("interactionMoveEnvelope: greeting.interactionMoveEnvelope"));
-assert(
-  guestClientSource.includes(
-    "recentMessages: recentMessages.slice(-6).map((message) => ({\n            id: message.id,"
-  ),
-  "Guest greeting history must preserve committed message ids."
-);
-assert(
-  guestClientSource.includes(
-    "recentMessages: messages.slice(-24).map((message) => ({\n              id: message.id,"
-  ),
-  "Guest send history must preserve committed message ids."
-);
-assert(
-  guestClientSource.includes(
-    ".filter((message) => message.id !== pending.turnId)\n              .slice(-24)\n              .map((message) => ({\n                id: message.id,"
-  ),
-  "Guest retry history must preserve committed message ids."
-);
+
+const guestClient = ts.createSourceFile("chat-client.tsx", guestClientSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const guestHistoryProjections: ts.Expression[] = [];
+const collectGuestHistory = (node: ts.Node) => {
+  if (ts.isPropertyAssignment(node) && node.name.getText(guestClient) === "recentMessages") {
+    const request = node.parent.parent.parent.parent;
+    if (ts.isCallExpression(request)) {
+      const [endpoint] = request.arguments;
+      if (endpoint && ts.isStringLiteral(endpoint) && ["/api/chat/guest/greeting", "/api/chat/guest"].includes(endpoint.text)) {
+        guestHistoryProjections.push(node.initializer);
+      }
+    }
+  }
+  ts.forEachChild(node, collectGuestHistory);
+};
+collectGuestHistory(guestClient);
+assert.equal(guestHistoryProjections.length, 3, "Guest greeting, send and retry must each project recent history.");
+
+const committedUserHistory = Array.from({ length: 25 }, (_, index) => ({
+  id: `guest-user-${index}`, role: "user", text: `Synthetic guest history ${index}`,
+}));
+const committedGreeting = {
+  id: envelopes.simple.assistantMoveId, role: "assistant", text: "你好。",
+  interactionMoveEnvelope: envelopes.simple,
+};
+const committedHistory = [...committedUserHistory, committedGreeting];
+const terminalSupport = { id: "guest-support", role: "system", text: "Synthetic terminal support" };
+const pending = { turnId: "guest-current" };
+const pendingMessage = { id: pending.turnId, role: "user", text: "Synthetic current turn" };
+const guestHistoryCases = [
+  { label: "greeting", scope: { recentMessages: [...committedHistory, terminalSupport] }, expected: committedHistory.slice(-6) },
+  { label: "send", scope: { messages: [...committedHistory, terminalSupport] }, expected: committedHistory.slice(-24) },
+  { label: "retry", scope: { messages: [...committedHistory, pendingMessage, terminalSupport], pending }, expected: committedHistory.slice(-24) },
+];
+for (const [index, { label, scope, expected }] of guestHistoryCases.entries()) {
+  const serialized = runInNewContext(`(${guestHistoryProjections[index].getText(guestClient)})`, scope, { timeout: 1000 });
+  assert(Array.isArray(serialized), `Guest ${label} must serialize an array.`);
+  assert.deepEqual(
+    Array.from(serialized, ({ id, role, content }) => ({ id, role, content })),
+    expected.map(({ id, role, text }) => ({ id, role, content: text })),
+    `Guest ${label} must retain committed message ids within the history budget and omit terminal support and the retried turn.`
+  );
+  assert.equal(serialized.at(-1).interactionMoveEnvelope, envelopes.simple, `Guest ${label} must preserve the committed greeting envelope.`);
+}
 
 const guestBootstrapRaceChecks = (async () => {
   type TestMessage = { id: string; role: "user" | "assistant" };
