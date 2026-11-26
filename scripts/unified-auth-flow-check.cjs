@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Mini Program production modules use CommonJS. */
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 const { readFileSync } = require("node:fs");
 
 const wxml = readFileSync(require.resolve("../miniprogram-project/pages/auth/auth.wxml"), "utf8");
@@ -7,6 +8,7 @@ const wxss = readFileSync(require.resolve("../miniprogram-project/pages/auth/aut
 const meWxml = readFileSync(require.resolve("../miniprogram-project/pages/me/me.wxml"), "utf8");
 const settingsWxml = readFileSync(require.resolve("../miniprogram-project/pages/settings/settings.wxml"), "utf8");
 const { getAvatarStyle, getGeneratedIdentity, getIdentityAt } = require("../miniprogram-project/utils/generated-identity.js");
+const { drawGuestIdentity, getGuestAvatarPath } = require("../miniprogram-project/utils/guest-identity.js");
 for (const label of ["微信登录", "游客模式", "微信绑定号码", "返回登录方式"]) assert.ok(wxml.includes(label));
 // Phone binding is intentionally hidden from the entry screen; retained handlers
 // are exercised below without implying that users can enter them from this UI.
@@ -41,9 +43,11 @@ assert.match(wxml, /consentInvalid[^\n]*consentShake/u);
 assert.match(wxss, /\.consent-invalid[^}]*#a95f55/u);
 assert.match(wxss, /@keyframes consent-shake/u);
 assert.match(wxss, /\.choice-sheet \.guest\{[^}]*display:flex[^}]*align-items:center[^}]*justify-content:center[^}]*align-self:stretch[^}]*width:100%[^}]*margin:0[^}]*text-align:center/u);
-assert.match(wxml, /名字和头像已随机生成。[^\n]*bindtap="randomizeGuest"[^>]*>重新生成/u);
-assert.match(wxml, /class="guest-avatar-choice"[^>]*bindtap="cycleGuestAvatar"/u);
+assert.match(wxml, /bindtap="randomizeGuest"[^>]*>换一组头像和昵称/u);
+assert.match(wxml, /<image\b[^>]*src="\{\{guestAvatarPath\}\}"/u);
+assert.doesNotMatch(wxml, /bindtap="cycleGuestAvatar"/u);
 assert.match(wxml, /class="guest-profile-row guest-nickname-row"[^\n]*bindinput="inputGuestNickname"/u);
+assert.match(meWxml, /!isLoggedIn[^"\n]*guestAvatarPath/u);
 assert.doesNotMatch(wxss, /\.guest-change\{[^}]*position:absolute/u);
 for (const markup of [meWxml, settingsWxml]) {
   assert.match(markup, /wx:if="\{\{(?:!isLoggedIn|dataMode === 'guest')\}\}"[^>]*url="\/pages\/auth\/auth\?mode=login"[^>]*>登录或注册/u);
@@ -70,14 +74,36 @@ let updateCalls = 0;
 let abandonCalls = 0;
 let abandonImpl = () => Promise.resolve({ accountRemoved: true });
 
+const storage = new Map();
 global.getApp = () => ({ globalData: {} });
 global.wx = {
+  getStorageSync: (key) => storage.get(key),
+  setStorageSync: (key, value) => storage.set(key, value),
   navigateTo: () => undefined,
   redirectTo: ({ url }) => { redirected = url; },
   chooseImage: () => undefined,
   getSystemInfoSync: () => ({ windowWidth: 390, statusBarHeight: 47 }),
   getMenuButtonBoundingClientRect: () => ({ bottom: 88 })
 };
+const hash = (value) => createHash("sha256").update(value).digest("hex");
+const poolKey = "xinqingGuestIdentityPool:v1";
+const guestIdentities = [];
+let previousId;
+for (let index = 0; index < 60; index++) {
+  const { id, nickname, avatarPath } = drawGuestIdentity(previousId);
+  assert.equal(avatarPath, getGuestAvatarPath(id));
+  assert(Array.from(nickname).length <= 12);
+  guestIdentities.push([id, nickname, hash(readFileSync(`${__dirname}/../miniprogram-project${avatarPath}`))]);
+  previousId = id;
+  if (index === 20) assert.equal(storage.get(poolKey).available, 30);
+  if (index === 21) assert.equal(storage.get(poolKey).available, 60);
+}
+assert.equal(new Set(guestIdentities.map(([id]) => id)).size, 60);
+assert.equal(hash(JSON.stringify(guestIdentities.toSorted((a, b) => a[0] - b[0]))),
+  "4b2b60a6746672cb0021a093053b74eff132c767bff04ab9fc8fa38cca9138de", "The approved name and original artwork must remain paired");
+assert.notEqual(drawGuestIdentity(previousId).id, previousId);
+assert.equal(getGuestAvatarPath("../private"), "");
+storage.clear();
 global.Page = (definition) => { pageDefinition = definition; };
 require.cache[require.resolve("../miniprogram-project/api/auth.js")] = { exports: {
   abandonProfileSession: (token) => { abandonCalls += 1; assert.ok(token); return abandonImpl(); },
@@ -144,9 +170,13 @@ const settle = async () => { for (let index = 0; index < 5; index += 1) await ne
   assert.equal(abandonCalls, 1, "a discarded login result must revoke its server session"); assert.equal(storedAuth?.user?.id, "sms");
 
   storedAuth = null; redirected = ""; const visitor = makePage(); visitor.togglePrivacy({ detail: { value: ["confirmed"] } }); visitor.showGuestWarning(); visitor.showGuestIdentity();
-  const firstAvatar = visitor.data.guestAvatarIndex;
-  visitor.inputGuestNickname({ detail: { value: "我的昵称" } }); visitor.cycleGuestAvatar(); assert.equal(visitor.data.guestNickname, "我的昵称"); assert.notEqual(visitor.data.guestAvatarIndex, firstAvatar);
-  visitor.randomizeGuest(); assert.notEqual(visitor.data.guestNickname, "我的昵称");
+  const firstAvatar = visitor.data.guestAvatarPath;
+  visitor.inputGuestNickname({ detail: { value: "我的昵称" } });
+  assert.equal(visitor.data.guestNickname, "我的昵称");
+  assert.equal(visitor.data.guestAvatarPath, firstAvatar);
+  visitor.randomizeGuest();
+  assert.notEqual(visitor.data.guestAvatarPath, firstAvatar);
+  assert.match(visitor.data.guestNickname, /^游客·/u);
   visitor.inputGuestNickname({ detail: { value: " " } }); visitor.startGuest(); assert.match(visitor.data.error, /昵称/u); assert.equal(guest, false);
   visitor.inputGuestNickname({ detail: { value: "慢慢来" } }); visitor.startGuest();
   redirected = "";
@@ -157,6 +187,7 @@ const settle = async () => { for (let index = 0; index < 5; index += 1) await ne
   const guestDefaultEntry = makePage(); guestDefaultEntry.onLoad({});
   assert.equal(redirected, "/pages/me/me", "ordinary guest entry must still return to the product");
   assert.equal(guest, true); assert.equal(guestProfile.nickname, "慢慢来"); assert.equal(redirected, "/pages/me/me");
+  assert.equal(getGuestAvatarPath(guestProfile.illustrationId), visitor.data.guestAvatarPath);
   redirected = ""; const returningGuest = makePage(); returningGuest.onLoad({}); assert.equal(redirected, "/pages/me/me");
 
   storedAuth = null;

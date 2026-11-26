@@ -19,6 +19,7 @@ const { authenticateWithWechatPhone, getWechatPhoneCode } = require("../../utils
 const { authenticateWithWechat } = require("../../utils/wechat-login");
 const { requireWechatPrivacyAuthorization, openWechatPrivacyContract } = require("../../utils/wechat-privacy");
 const { getAvatarStyle, getGeneratedIdentity } = require("../../utils/generated-identity");
+const { getGuestAvatarPath } = require("../../utils/guest-identity");
 
 const getMembershipDays = (createdAt) => {
   if (!createdAt) return null;
@@ -68,6 +69,7 @@ Page({
     originalProfileNickname: "",
     avatarLocalPath: "",
     avatarPreview: "",
+    guestAvatarPath: "",
     guestInitial: "晴",
     guestAvatarStyle: getAvatarStyle(0),
     isSavingProfile: false
@@ -121,6 +123,7 @@ Page({
       originalProfileNickname: preserveProfileDraft ? this.data.originalProfileNickname : (auth?.user?.nickname || ""),
       avatarLocalPath: preserveProfileDraft ? this.data.avatarLocalPath : "",
       avatarPreview: preserveProfileDraft ? this.data.avatarPreview : getCachedProfileAvatar(auth?.user?.avatarUrl || ""),
+      guestAvatarPath: getGuestAvatarPath(guestProfile?.illustrationId),
       guestInitial: visibleNickname.slice(0, 1) || "慢",
       guestAvatarStyle: auth ? generatedIdentity.avatarStyle : getAvatarStyle(guestProfile?.avatarIndex),
       isSavingProfile: userChanged ? false : this.data.isSavingProfile,

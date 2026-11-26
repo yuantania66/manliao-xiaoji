@@ -62,8 +62,8 @@
 
   <view wx:elif="{{stage === 'guestIdentity'}}" class="sheet guest-identity-sheet">
     <view class="handle"></view><view class="sheet-title compact">选择你的本机身份</view>
-    <view class="guest-helper"><text>名字和头像已随机生成。</text><button bindtap="randomizeGuest">重新生成 <text aria-hidden="true">↻</text></button></view>
-    <view class="guest-profile-row"><text>头像</text><button class="guest-avatar-choice" bindtap="cycleGuestAvatar" aria-label="切换头像配色"><view class="guest-avatar" style="background: {{guestAvatarStyle}}">{{guestInitial}}</view><text>点击切换</text></button></view>
+    <view class="guest-helper"><text>名字和头像已随机生成。</text><button bindtap="randomizeGuest">换一组头像和昵称</button></view>
+    <view class="guest-profile-row"><text>头像</text><view class="guest-avatar-choice"><image class="guest-avatar" src="{{guestAvatarPath}}" mode="aspectFill" /></view></view>
     <view class="divider"></view>
     <view class="guest-profile-row guest-nickname-row"><text>昵称</text><input type="nickname" maxlength="12" value="{{guestNickname}}" placeholder="2–12 个字" bindinput="inputGuestNickname" /></view>
     <view wx:if="{{error}}" class="error">{{error}}</view>

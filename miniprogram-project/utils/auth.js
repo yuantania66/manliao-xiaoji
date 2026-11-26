@@ -1,4 +1,5 @@
 const { isOwnerPreview } = require("./owner-preview");
+const { getGuestAvatarPath } = require("./guest-identity");
 const AUTH_KEY = "xinqingAuth";
 const GUEST_KEY = "xinqingGuestMode";
 const GUEST_PROFILE_KEY = "xinqingGuestProfile";
@@ -243,7 +244,8 @@ const setGuestProfile = (profile) => {
   }
   wx.setStorageSync(GUEST_PROFILE_KEY, {
     nickname: profile.nickname.trim(),
-    avatarIndex: Number.isInteger(profile.avatarIndex) ? profile.avatarIndex : 0
+    avatarIndex: Number.isInteger(profile.avatarIndex) ? profile.avatarIndex : 0,
+    ...(getGuestAvatarPath(profile.illustrationId) ? { illustrationId: profile.illustrationId } : {})
   });
 };
 

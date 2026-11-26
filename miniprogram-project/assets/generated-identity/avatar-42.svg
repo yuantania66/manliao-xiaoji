@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 160 160">
+  <rect width="160" height="160" rx="32" fill="#e5eadd"/><circle cx="130" cy="28" r="18" fill="#f9e5a5"/>
+  <path d="M0 128Q40 94 90 124T160 114V160H0" fill="#a7b9a0"/>
+  <ellipse cx="80" cy="147" rx="43" ry="47" fill="#bd906c"/><circle cx="45" cy="57" r="20" fill="#bd906c"/><circle cx="114" cy="57" r="20" fill="#bd906c"/>
+  <circle cx="45" cy="57" r="11" fill="#e4b798"/><circle cx="114" cy="57" r="11" fill="#e4b798"/><ellipse cx="80" cy="86" rx="49" ry="45" fill="#cfaa84"/>
+  <ellipse cx="80" cy="102" rx="25" ry="19" fill="#f5dfbe"/><circle cx="61" cy="83" r="4" fill="#4b3d32"/><circle cx="99" cy="83" r="4" fill="#4b3d32"/><path d="M74 97Q80 91 86 97Q80 108 74 97M80 103V109M80 109Q71 115 69 108M80 109Q89 115 91 108" fill="#4b3d32" stroke="#4b3d32" stroke-width="2"/>
+<circle cx="80" cy="139" r="21" fill="#bd9cae"/><g fill="none" stroke="#92798c" stroke-width="2"><path d="M62 128Q85 128 94 151M67 122Q92 123 100 141M61 136Q77 136 85 158M65 153Q64 134 91 120M74 159Q70 138 98 130M98 149Q117 149 120 158"/></g><ellipse cx="51" cy="143" rx="10" ry="8" fill="#bd906c"/><ellipse cx="111" cy="143" rx="10" ry="8" fill="#bd906c"/>
+</svg>

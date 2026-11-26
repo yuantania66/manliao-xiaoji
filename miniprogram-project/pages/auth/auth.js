@@ -32,10 +32,9 @@ const {
   getLoginBackgroundTopColor
 } = require("../../utils/login-time-background");
 const { requireWechatPrivacyAuthorization, openWechatPrivacyContract } = require("../../utils/wechat-privacy");
+const { drawGuestIdentity } = require("../../utils/guest-identity");
 const {
   getGeneratedIdentity,
-  getIdentityAt,
-  getNextAvatarIndex,
   getRandomIdentity,
   getRandomProfileIdentity
 } = require("../../utils/generated-identity");
@@ -54,7 +53,7 @@ const createBackgroundBlend = (color) => {
   const [red, green, blue] = color.match(/[0-9a-f]{2}/giu).map((value) => parseInt(value, 16));
   return `linear-gradient(180deg, rgba(${red}, ${green}, ${blue}, 1) 0%, rgba(${red}, ${green}, ${blue}, 0) 100%)`;
 };
-const INITIAL_GUEST_IDENTITY = getRandomIdentity();
+const INITIAL_PROFILE_AVATAR_STYLE = getRandomIdentity().avatarStyle;
 
 Page({
   data: {
@@ -89,12 +88,10 @@ Page({
     profileNicknameError: "",
     profileCanvasMounted: false,
     profileInitial: "慢",
-    profileAvatarStyle: INITIAL_GUEST_IDENTITY.avatarStyle,
-    guestNameIndex: INITIAL_GUEST_IDENTITY.nameIndex,
-    guestNickname: INITIAL_GUEST_IDENTITY.nickname,
-    guestInitial: INITIAL_GUEST_IDENTITY.initial,
-    guestAvatarIndex: INITIAL_GUEST_IDENTITY.avatarIndex,
-    guestAvatarStyle: INITIAL_GUEST_IDENTITY.avatarStyle
+    profileAvatarStyle: INITIAL_PROFILE_AVATAR_STYLE,
+    guestIllustrationId: null,
+    guestNickname: "",
+    guestAvatarPath: ""
   },
 
   onLoad(options) {
@@ -493,37 +490,24 @@ Page({
   },
   showGuestIdentity() { this.randomizeGuest(); this.setStage("guestIdentity"); },
   randomizeGuest() {
-    const randomIdentity = getRandomIdentity();
-    const generated = randomIdentity.nameIndex === this.data.guestNameIndex && randomIdentity.avatarIndex === this.data.guestAvatarIndex
-      ? getIdentityAt(this.data.guestNameIndex + 1, this.data.guestAvatarIndex + 1)
-      : randomIdentity;
+    const identity = drawGuestIdentity(this.data.guestIllustrationId);
     this.setData({
-      guestNameIndex: generated.nameIndex,
-      guestNickname: generated.nickname,
-      guestInitial: generated.initial,
-      guestAvatarIndex: generated.avatarIndex,
-      guestAvatarStyle: generated.avatarStyle,
-      error: ""
-    });
-  },
-  cycleGuestAvatar() {
-    const generated = getIdentityAt(this.data.guestNameIndex, getNextAvatarIndex(this.data.guestAvatarIndex));
-    this.setData({
-      guestAvatarIndex: generated.avatarIndex,
-      guestAvatarStyle: generated.avatarStyle,
+      guestIllustrationId: identity.id,
+      guestNickname: identity.nickname,
+      guestAvatarPath: identity.avatarPath,
       error: ""
     });
   },
   inputGuestNickname(event) {
     const guestNickname = String(event.detail.value || "");
-    this.setData({ guestNickname, guestInitial: guestNickname.trim().slice(0, 1) || "慢", error: "" });
+    this.setData({ guestNickname, error: "" });
   },
   startGuest() {
     if (isOwnerPreview()) return;
     const nickname = this.data.guestNickname.trim();
     const length = Array.from(nickname).length;
     if (length < 2 || length > 12) { this.setData({ error: "昵称请填写 2–12 个字" }); return; }
-    setGuestProfile({ nickname, avatarIndex: this.data.guestAvatarIndex });
+    setGuestProfile({ nickname, illustrationId: this.data.guestIllustrationId });
     enterGuest();
     wx.redirectTo({ url: "/pages/me/me" });
   },

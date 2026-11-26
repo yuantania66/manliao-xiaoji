@@ -1000,4 +1000,21 @@ assert.equal(completeMe.data.profileRequired, false);
 completeMe.skipProfile();
 assert.equal(completeMe.data.profileEditing, false, "complete profile editing must remain cancellable");
 
+storage.clear();
+auth.setGuestProfile({ nickname: "月白", avatarIndex: 2, illustrationId: "untrusted" });
+auth.enterGuest();
+const guestMe = loadPage(mePath);
+guestMe.onShow();
+assert.deepEqual(auth.getGuestProfile(), { nickname: "月白", avatarIndex: 2 });
+assert.equal(guestMe.data.profileNickname, "月白");
+assert.equal(guestMe.data.guestAvatarPath, "", "Legacy guest colors must not be reinterpreted as illustrations");
+auth.setGuestProfile({ nickname: "我的昵称", illustrationId: 27 });
+guestMe.onShow();
+assert.equal(guestMe.data.profileNickname, "我的昵称");
+assert.equal(guestMe.data.guestAvatarPath, "/assets/generated-identity/avatar-27.svg");
+auth.saveAuth(completeAuth);
+guestMe.onShow();
+await tick();
+assert.equal(guestMe.data.guestAvatarPath, "", "A registered account must not inherit the guest avatar");
+
 console.log("Miniapp login release check passed.");
