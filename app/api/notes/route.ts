@@ -276,10 +276,14 @@ export async function POST(request: NextRequest) {
         return created;
       });
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      const duplicate = error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
+      // A concurrent original can bind its uploads after our first idempotency lookup.
+      const mediaConflict = uploadIds.length > 0 && error instanceof AppError &&
+        (error.code === "VALIDATION_ERROR" || error.code === "CONFLICT");
+      if (duplicate || mediaConflict) {
         const replay = await prisma.note.findUnique({ where: { userId_clientRequestId: { userId: user.id, clientRequestId } } });
         if (replay?.requestHash === requestHash) return ok(serializeNote(replay));
-        throw new AppError("CONFLICT", "该保存请求已用于另一份小记", 409);
+        if (duplicate || replay) throw new AppError("CONFLICT", "该保存请求已用于另一份小记", 409);
       }
       throw error;
     }

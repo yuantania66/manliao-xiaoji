@@ -21,7 +21,7 @@ const listAllNotes = async (params = {}, canContinue) => {
   throw new Error("小记数量过多，请稍后重试");
 };
 
-const createNote = ({ content, mood, mediaUrls = [], clientRequestId }) =>
+const createNote = ({ content, mood, mediaUrls = [], clientRequestId, recordDate }) =>
   request({
     url: "/api/notes",
     method: "POST",
@@ -30,7 +30,8 @@ const createNote = ({ content, mood, mediaUrls = [], clientRequestId }) =>
       moodName: mood ? mood.name : undefined,
       moodIcon: mood ? mood.icon : undefined,
       mediaUrls,
-      clientRequestId
+      clientRequestId,
+      recordDate
     }
   });
 

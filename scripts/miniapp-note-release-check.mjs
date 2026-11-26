@@ -128,6 +128,7 @@ assert.equal(local.writeNoteDraft(restartDraft, "guest"), true);
 assert.deepEqual(local.readNoteDraft("guest"), withOwner(restartDraft, "guest"));
 
 const requestModule = require("../miniprogram-project/utils/request.js");
+const originalNoteRequest = requestModule.request;
 const originalWx = global.wx;
 const searchRequests = [];
 const searchNavigations = [];
@@ -509,6 +510,176 @@ auth.clearAuth();
 auth.enterGuest();
 assert.deepEqual(local.readNoteDraft("guest"), withOwner(stableDraft, "guest"), "guest draft must survive A to B and return");
 wx.getFileSystemManager = immediateFileSystemManager;
+
+// Exercise the actual note page, upload and request adapters with in-memory responses.
+requestModule.request = originalNoteRequest;
+const photoTransfers = [];
+const photoPosts = [];
+const photoCleanups = [];
+const noteSaveStorage = global.wx;
+let openedSavedHistory = 0;
+global.wx = {
+  ...originalWx,
+  getAccountInfoSync: () => ({ miniProgram: { envVersion: "develop" } }),
+  uploadFile: (options) => photoTransfers.push(options),
+  request(options) {
+    if (options.method === "DELETE") {
+      assert.match(options.url, /\/api\/uploads\/notes$/);
+      photoCleanups.push(options);
+      options.success({ statusCode: 200, data: { ok: true, data: { deleted: options.data.urls.length } } });
+    } else {
+      assert.equal(options.method, "POST");
+      assert.match(options.url, /\/api\/notes$/);
+      photoPosts.push(options);
+    }
+  }
+};
+const createPhotoPage = () => {
+  const page = createNotePage();
+  page.openSavedHistory = () => { openedSavedHistory += 1; };
+  page.onLoad({});
+  page.onShow();
+  return page;
+};
+const startPhoto = async (page, text, suffix) => {
+  const path = `/user-data/photo-${suffix}.jpg`;
+  const before = photoTransfers.length;
+  page.setData({ mediaItems: [{ type: "image", url: path, thumbUrl: path }], hasMedia: true, mediaCount: 1 });
+  page.onInput({ detail: { value: text } });
+  page.saveNote();
+  await settleSearch();
+  assert.equal(photoTransfers.length, before + 1);
+  const url = `https://staging.manliaoxiaoji.com/api/uploads/notes/fixture-${suffix}?token=fixture`;
+  photoTransfers.at(-1).success({ statusCode: 200, data: JSON.stringify({ ok: true, data: { items: [{ url }] } }) });
+  await settleSearch();
+  return photoPosts.at(-1);
+};
+const finishPhoto = (request) => request.success({ statusCode: 200, data: { ok: true, data: {
+  id: "persisted-note", content: request.data.content, mediaUrls: request.data.mediaUrls, recordDate: request.data.recordDate
+} } });
+const originalNoteClock = Date.now;
+try {
+  signInForSearch("photo-a");
+  Date.now = () => Date.parse("2026-11-26T15:59:00.000Z");
+  const beforeTimeout = createPhotoPage();
+  const committedRequest = await startPhoto(beforeTimeout, "合成照片小记", "first");
+  assert.equal(committedRequest.data.recordDate, "2026-11-26");
+  committedRequest.fail({ errMsg: "request:fail timeout" });
+  await settleSearch();
+  assert.match(beforeTimeout.data.statusText, /保存结果暂时无法确认/);
+  assert.equal(photoCleanups.length, 0, "Never discard media after an unconfirmed save");
+  beforeTimeout.onUnload();
+
+  Date.now = () => Date.parse("2026-11-26T16:01:00.000Z");
+  const reopened = createPhotoPage();
+  reopened.saveNote();
+  await settleSearch();
+  const replay = photoPosts.at(-1);
+  assert.notEqual(replay, committedRequest);
+  assert.deepEqual(replay.data, committedRequest.data, "Reopening across midnight retries the original photo payload verbatim");
+  assert.equal(photoTransfers.length, 1, "Do not upload the snapshot again");
+  replay.success({ statusCode: 400, data: { ok: false, error: { code: "VALIDATION_ERROR", message: "图片已被使用" } } });
+  await settleSearch();
+  assert.match(reopened.data.statusText, /保存结果暂时无法确认/);
+  assert.equal(photoCleanups.length, 0, "An older server's validation reply can race with the original commit");
+  reopened.saveNote();
+  await settleSearch();
+  const finalReplay = photoPosts.at(-1);
+  assert.notEqual(finalReplay, replay);
+  assert.deepEqual(finalReplay.data, committedRequest.data);
+  assert.equal(photoTransfers.length, 1);
+  finishPhoto(finalReplay);
+  await settleSearch();
+  assert.equal(openedSavedHistory, 1);
+  assert.equal(local.readNoteDraft("authenticated:photo-a"), null);
+  assert.equal(photoCleanups.length, 0);
+
+  const falseResponsePage = createPhotoPage();
+  const falseResponse = await startPhoto(falseResponsePage, "合成回执损坏的照片小记", "false-response");
+  falseResponse.success({ statusCode: 400, data: "<html>intermediary</html>" });
+  await settleSearch();
+  assert.match(falseResponsePage.data.statusText, /保存结果暂时无法确认/);
+  assert.equal(photoCleanups.length, 0, "HTML 400 cannot authorize cleanup");
+  falseResponsePage.saveNote();
+  await settleSearch();
+  photoPosts.at(-1).success({ statusCode: 200, data: { ok: true, data: { id: "unrelated" } } });
+  await settleSearch();
+  assert.match(falseResponsePage.data.statusText, /保存结果暂时无法确认/);
+  falseResponsePage.saveNote();
+  await settleSearch();
+  photoPosts.at(-1).success({ statusCode: 409, data: { ok: false, error: { code: "CONFLICT", message: "该保存请求已用于另一份小记" } } });
+  await settleSearch();
+  assert.match(falseResponsePage.data.statusText, /该保存请求已用于另一份小记/);
+  assert.equal(photoCleanups.length, 0, "A conflicting request cannot authorize deleting media");
+  assert.deepEqual(photoPosts.at(-1).data, falseResponse.data);
+  assert.equal(photoTransfers.length, 2);
+
+  signInForSearch("photo-b");
+  const other = createPhotoPage();
+  assert.equal(other.data.hasContent, false);
+  assert.notEqual(other.data.clientRequestId, falseResponse.data.clientRequestId);
+  const rejected = await startPhoto(other, "合成明确被拒的小记", "rejected");
+  rejected.success({ statusCode: 400, data: { ok: false, error: { code: "VALIDATION_ERROR", message: "图片不属于当前用户" } } });
+  await settleSearch();
+  assert.deepEqual(photoCleanups.at(-1).data.urls, rejected.data.mediaUrls);
+  assert.equal(photoCleanups.at(-1).header.Authorization, "Bearer photo-b");
+  assert.equal(other.data.content, "合成明确被拒的小记");
+  assert.equal(local.readNoteDraft("authenticated:photo-b").pendingSave, undefined);
+
+  const editedPage = createPhotoPage();
+  const beforeEdit = await startPhoto(editedPage, "照片原草稿", "edited");
+  editedPage.onInput({ detail: { value: "继续编辑的草稿" } });
+  finishPhoto(beforeEdit);
+  await settleSearch();
+  assert.equal(openedSavedHistory, 1, "Confirming the submitted version must not navigate away from new edits");
+  assert.equal(editedPage.data.content, "继续编辑的草稿");
+  assert.notEqual(editedPage.data.clientRequestId, beforeEdit.data.clientRequestId);
+  assert.equal(local.readNoteDraft("authenticated:photo-b").content, "继续编辑的草稿");
+
+  const changingAccounts = await startPhoto(editedPage, "换号前的小记", "late-account");
+  const beforeSwitchCleanup = photoCleanups.length;
+  signInForSearch("photo-c");
+  editedPage.onShow();
+  changingAccounts.success({ statusCode: 400, data: { ok: false, error: { code: "VALIDATION_ERROR", message: "图片不属于当前用户" } } });
+  await settleSearch();
+  assert.equal(editedPage.data.content, "");
+  assert.equal(photoCleanups.length, beforeSwitchCleanup, "An older account receipt cannot clear or clean a draft after switching accounts");
+  assert.equal(local.readNoteDraft("authenticated:photo-c"), null);
+  signInForSearch("photo-b");
+  assert.equal(local.readNoteDraft("authenticated:photo-b").pendingSave.clientRequestId, changingAccounts.data.clientRequestId);
+
+  signInForSearch("photo-two-composers");
+  const firstComposer = createPhotoPage();
+  const firstComposerPost = await startPhoto(firstComposer, "第一个页面提交的原稿", "first-composer");
+  firstComposer.onHide();
+  const secondComposer = createPhotoPage();
+  secondComposer.onInput({ detail: { value: "第二个页面里的新草稿" } });
+  finishPhoto(firstComposerPost);
+  await settleSearch();
+  const sameOwner = "authenticated:photo-two-composers";
+  assert.equal(local.readNoteDraft(sameOwner)?.content, "第二个页面里的新草稿", "A hidden composer cannot erase newer edits in another page for the same account");
+  secondComposer.onHide();
+  firstComposer.onShow();
+  assert.equal(firstComposer.data.content, "第二个页面里的新草稿", "Returning to an older composer reads the current account draft");
+  firstComposer.onHide();
+  firstComposer.onUnload();
+  assert.equal(local.readNoteDraft(sameOwner)?.content, "第二个页面里的新草稿", "Unloading a hidden composer cannot overwrite the current draft");
+  secondComposer.onShow();
+  const transfersBeforeReplay = photoTransfers.length;
+  secondComposer.saveNote();
+  await settleSearch();
+  const secondComposerPost = photoPosts.at(-1);
+  assert.notEqual(secondComposerPost, firstComposerPost);
+  assert.deepEqual(secondComposerPost.data, firstComposerPost.data);
+  assert.equal(photoTransfers.length, transfersBeforeReplay);
+  finishPhoto(secondComposerPost);
+  await settleSearch();
+  assert.equal(local.readNoteDraft(sameOwner)?.content, "第二个页面里的新草稿");
+  assert.notEqual(local.readNoteDraft(sameOwner)?.clientRequestId, firstComposerPost.data.clientRequestId);
+} finally {
+  Date.now = originalNoteClock;
+  global.wx = noteSaveStorage;
+}
 
 const { getShareableSlip } = require("../miniprogram-project/utils/note-slip.js");
 const { WALLPAPER_COPIES } = require("../miniprogram-project/utils/note-wallpaper-state.js");

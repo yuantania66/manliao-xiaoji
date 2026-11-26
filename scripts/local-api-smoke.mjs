@@ -392,17 +392,24 @@ addCheck("image upload accepts png", async () => {
 
 addCheck("image-only note is idempotent and deletes derived data", async () => {
   const clientRequestId = `smoke-image-note-${Date.now()}`;
-  const payload = { content: "", mediaUrls: [uploadedUrl], clientRequestId };
+  const payload = { content: "", mediaUrls: [uploadedUrl], clientRequestId, recordDate: "2026-07-02" };
   const created = expectOk(await request("/api/notes", { method: "POST", body: JSON.stringify(payload) }), "create image-only note");
   const replay = expectOk(await request("/api/notes", { method: "POST", body: JSON.stringify(payload) }), "replay image-only note");
-  if (replay.id !== created.id) throw new Error("image-only note: idempotent replay created a duplicate");
+  if (replay.id !== created.id || replay.recordDate !== payload.recordDate || replay.mediaUrls?.[0] !== uploadedUrl) {
+    throw new Error("image-only note: replay did not retain the original note, date and image");
+  }
+  const imagePath = new URL(uploadedUrl).pathname + new URL(uploadedUrl).search;
+  const preview = await fetchWithTimeout(imagePath);
+  if (!preview.ok || preview.headers.get("content-type") !== "image/png" || (await preview.arrayBuffer()).byteLength === 0) {
+    throw new Error("image-only note: saved image cannot be read after replay");
+  }
 
   expectStatus(await request("/api/notes", { method: "POST", body: JSON.stringify({ ...payload, content: "different" }) }), 409, "idempotency conflict");
   const rawCount = await prisma.rawMemory.count({ where: { userId, sourceId: created.id } });
   if (rawCount !== 0) throw new Error("image-only note: text RawMemory must not be created");
 
   expectOk(await request(`/api/notes/${created.id}`, { method: "DELETE" }), "delete image-only note");
-  expectStatus(await request(new URL(uploadedUrl).pathname + new URL(uploadedUrl).search), 404, "deleted note upload");
+  expectStatus(await request(imagePath), 404, "deleted note upload");
   if (await prisma.noteUpload.count({ where: { userId, noteId: created.id } })) throw new Error("deleted note: upload row remains");
   uploadedUrl = "";
 });

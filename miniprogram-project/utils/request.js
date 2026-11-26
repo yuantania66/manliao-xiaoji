@@ -46,6 +46,7 @@ const request = ({ url, method = "GET", data, auth = true, headers = {}, timeout
             "服务暂时不可用";
           const error = new Error(errorMessage);
           error.statusCode = res.statusCode;
+          if (isObject && body.ok === false && typeof body.error?.code === "string") error.code = body.error.code;
           reject(error);
           return;
         }

@@ -6,28 +6,33 @@ import { extractObservationWords } from "../services/insights/observationService
 import { assertInsightsConsent, createInsightsConsent } from "../services/insights/consentAuthority";
 
 const require = createRequire(import.meta.url);
-const { createNoteSlip } = require("../miniprogram-project/utils/note-slip.js");
+const { getShareableSlip, getWallpaperSize } = require("../miniprogram-project/utils/note-slip.js");
+const { WALLPAPER_COPIES } = require("../miniprogram-project/utils/note-wallpaper-state.js");
+const { cardMethods } = require("../miniprogram-project/utils/note-card-presenter.js");
 
 const read = (path: string) => readFileSync(path, "utf8");
 
 const noteJs = read("miniprogram-project/pages/note/note.js");
 const noteWxml = read("miniprogram-project/pages/note/note.wxml");
-const noteWxss = read("miniprogram-project/pages/note/note.wxss");
-const reflectiveSlip = createNoteSlip("我也不知道我为什么要这样对你，我也不想继续这样。", 0);
-assert.equal(reflectiveSlip.quote, "先不用急着找到答案。");
-assert.match(reflectiveSlip.caption, /不想继续.*希望接下来/);
-assert.equal(reflectiveSlip.quote.includes("我也不知道"), false);
-const imageSlip = createNoteSlip("", 2);
-assert.match(imageSlip.quote, /这些画面/);
-assert.match(imageSlip.quote, /细节/);
-assert.match(noteJs, /createNoteSlip/);
-assert.match(noteJs, /换个版式/);
-assert.doesNotMatch(noteWxml, /分享给朋友/);
-assert.match(noteWxml, /scroll-view scroll-y class="slip-sheet"/);
-assert.match(noteWxss, /safe-area-inset-bottom/);
-assert.match(noteWxss, /width:\s*calc\(100% - 72rpx\)/);
+const noteCardWxml = read("miniprogram-project/templates/note-card.wxml");
+const noteCardWxss = read("miniprogram-project/styles/note-card.wxss");
+const privateCopy = "合成的未授权小记原文";
+const approvedCopy = WALLPAPER_COPIES[0];
+assert.deepEqual(getShareableSlip(approvedCopy), { quote: approvedCopy.quote, caption: approvedCopy.caption });
+assert.equal(getShareableSlip({ ...approvedCopy, quote: privateCopy }), null);
+assert.deepEqual(getWallpaperSize({ screenWidth: 390, screenHeight: 844 }), { width: 1080, height: 2337 });
+const menuShare = cardMethods.onShareAppMessage.call({ data: { slip: { ...approvedCopy, quote: privateCopy } } }, { from: "menu" });
+assert.equal(menuShare.path, "/pages/home/home");
+assert(!JSON.stringify(menuShare).includes(privateCopy));
+assert.match(noteJs, /cardMethods/);
+assert.match(noteWxml, /<include src="\.\.\/\.\.\/templates\/note-card\.wxml"/);
+assert.match(noteCardWxml, /wx:if="\{\{shareReady\}\}"[^>]*open-type="share"/);
+assert.match(noteCardWxml, /bindtap="saveImage"/);
+assert.match(noteCardWxml, /top: \{\{slipTop\}\}px; bottom: \{\{slipBottom\}\}px/);
+assert.match(noteCardWxss, /width:\s*calc\(100% - 72rpx\)/);
 const noteHistoryWxml = read("miniprogram-project/pages/note-history/note-history.wxml");
-assert.match(noteHistoryWxml, /top: \{\{actionTop\}\}px; right: \{\{actionRight\}\}px/);
+assert.match(noteHistoryWxml, /class="back history-back" style="top: \{\{backTop\}\}px;"/);
+assert.match(noteHistoryWxml, /bindtap="openComposer"/);
 
 const appJson = JSON.parse(read("miniprogram-project/app.json"));
 assert.equal(appJson.__usePrivacyCheck__, true);
@@ -95,4 +100,4 @@ assert.equal(meaningfulWords.find((item) => item.word === "公园")?.count, 3);
 assert.equal(meaningfulWords.find((item) => item.word === "上班")?.count, 2);
 assert.equal(meaningfulWords.some((item) => item.word === "项目进度"), false);
 
-console.log("Miniapp real-device release check passed.");
+console.log("Miniapp release preflight passed offline.");
