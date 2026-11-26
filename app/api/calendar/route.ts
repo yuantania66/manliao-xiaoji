@@ -5,6 +5,7 @@ import { failFromError, ok } from "@/lib/api-response";
 import { requireUser } from "@/lib/auth";
 import { AppError } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
+import { excludeTerminalChatSupport } from "@/lib/chat-terminal-support";
 
 const parseMonth = (value: string | null) => {
   const month =
@@ -95,6 +96,7 @@ export async function GET(request: NextRequest) {
       prisma.chatMessage.findMany({
         where: {
           userId: user.id,
+          ...excludeTerminalChatSupport,
           status: { not: MessageStatus.BLOCKED },
           createdAt: { gte: start, lt: end },
         },

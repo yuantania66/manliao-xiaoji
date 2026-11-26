@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { terminalChatSupportPrefix } from "@/lib/chat-terminal-support";
 
 import {
   GovernanceAuditResult,
@@ -55,13 +56,20 @@ export const requestP5Deletion = async (input: {
     } });
     await tx.governanceSourceEdge.updateMany({ where: { userId, sessionId: input.chatSessionId, sourceMessageId: input.sourceMessageId }, data: { requestId: request.id } });
     await tx.chatMessage.update({ where: { id: input.sourceMessageId }, data: { content: "", interactionMetadata: Prisma.DbNull, status: MessageStatus.BLOCKED, contentDeletedAt: input.now } });
+    const support = await tx.chatMessage.updateMany({
+      where: {
+        userId, sessionId: input.chatSessionId, replyToMessageId: input.sourceMessageId,
+        role: "SYSTEM", id: { startsWith: terminalChatSupportPrefix }, contentDeletedAt: null,
+      },
+      data: { content: "", interactionMetadata: Prisma.DbNull, status: MessageStatus.BLOCKED, contentDeletedAt: input.now },
+    });
     await tx.assistantPublication.updateMany({
       where: { userId, sessionId: input.chatSessionId, OR: [{ userMessageId: input.sourceMessageId }, { committedMessageId: input.sourceMessageId }] },
       data: { draftContent: "", finalContent: null, contentDeletedAt: input.now, leaseOwner: null, leaseExpiresAt: null },
     });
     const immediate = await tx.governanceSourceEdge.updateMany({ where: { requestId: request.id, targetKind: { in: [...IMMEDIATE_KINDS] }, invalidatedAt: null }, data: { invalidatedAt: input.now } });
     await tx.governanceDeletionRequest.update({ where: { id: request.id }, data: { replayPurgedAt: input.now } });
-    await writeAudit(tx, { requestId: request.id, phase: GovernanceDeletionPhase.VISIBILITY, now: input.now, effectCount: 1 + immediate.count, attempt: 0 });
+    await writeAudit(tx, { requestId: request.id, phase: GovernanceDeletionPhase.VISIBILITY, now: input.now, effectCount: 1 + support.count + immediate.count, attempt: 0 });
     return tx.governanceDeletionRequest.findUniqueOrThrow({ where: { id: request.id } });
   }, { isolationLevel: "Serializable" });
 };

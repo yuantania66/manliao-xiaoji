@@ -26,7 +26,7 @@
       <view wx:if="{{isGreetingLoading}}" class="greeting-loading" aria-live="polite">正在准备一句问候…</view>
       <view wx:elif="{{isEmpty}}" class="empty-copy">可以从一点点开始。</view>
       <block wx:for="{{messages}}" wx:key="id">
-        <view id="msg-{{item.id}}" class="message-row {{item.role === 'user' ? 'message-user' : item.role === 'system' ? 'message-system' : 'message-ai'}} {{item.isSelectedTarget ? 'message-selected' : ''}}">
+        <view id="msg-{{item.id}}" class="message-row {{item.role === 'user' ? 'message-user' : item.role === 'system' && !item.supportFromAssistant ? 'message-system' : 'message-ai'}} {{item.isSelectedTarget ? 'message-selected' : ''}}">
           <view wx:if="{{item.timeLabel}}" class="message-time">{{item.timeLabel}}</view>
           <view class="message-bubble">
             <view wx:if="{{item.showRecoveryApology && item.text}}">对不起，刚才回晚了。</view>

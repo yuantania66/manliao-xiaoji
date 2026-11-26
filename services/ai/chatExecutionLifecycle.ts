@@ -139,6 +139,7 @@ export type UserSafeExecutionStatus = {
   message: string;
   retryable: boolean;
   turnId: string;
+  supportFromAssistant?: true;
 };
 
 export const createExecutionIdentity = ({

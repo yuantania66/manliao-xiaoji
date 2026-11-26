@@ -8,6 +8,7 @@ import {
 } from "@prisma/client";
 
 import { prisma } from "@/lib/prisma";
+import { terminalChatSupportPrefix } from "@/lib/chat-terminal-support";
 import {
   attachCommittedAssistantMoveEnvelope,
   activeHandoff,
@@ -19,6 +20,7 @@ import {
 } from "@/conversation-os";
 
 import { createChatReply } from "./chatOrchestrationService";
+import { selectChatFailureSupport } from "./chatFailureSupport";
 import { readApprovedChatReplyAdviceForSource } from "./chatReplyReviewPacket";
 import { buildConversationRetrievalContext, needsChatSourceLookup } from "@/services/understanding/retrievalContextService";
 import { createChatMemoryContext, createNoteMemoryContext } from "./dataLayers";
@@ -112,6 +114,7 @@ export const recoveryApologyMessageSelect = {
   content: true,
   contentDeletedAt: true,
   status: true,
+  interactionMetadata: true,
   createdAt: true,
   replyToMessage: { select: {
     id: true, userId: true, sessionId: true, role: true, status: true, contentDeletedAt: true,
@@ -123,6 +126,18 @@ export const recoveryApologyMessageSelect = {
 } satisfies Prisma.ChatMessageSelect;
 
 type RecoveryApologyMessage = Prisma.ChatMessageGetPayload<{ select: typeof recoveryApologyMessageSelect }>;
+
+export const presentTerminalChatSupport = (message: RecoveryApologyMessage): { supportFromAssistant?: true } => {
+  const source = message.replyToMessage;
+  const metadata = message.interactionMetadata;
+  if (message.role !== MessageRole.SYSTEM || message.status !== MessageStatus.FALLBACK || message.contentDeletedAt !== null ||
+      !message.content.trim() || !source || source.role !== MessageRole.USER || source.contentDeletedAt !== null ||
+      source.id !== message.replyToMessageId || source.userId !== message.userId || source.sessionId !== message.sessionId ||
+      source.status === MessageStatus.BLOCKED || message.id !== `${terminalChatSupportPrefix}${source.id}` ||
+      !metadata || typeof metadata !== "object" || Array.isArray(metadata) || metadata.schemaVersion !== 1 ||
+      metadata.kind !== "chat_terminal_support" || metadata.turnId !== source.id) return {};
+  return { supportFromAssistant: true };
+};
 
 export const presentRecoveryApology = (message: RecoveryApologyMessage): { recoveryApology?: true } => {
   const { aiGeneration, replyToMessage } = message;
@@ -214,6 +229,42 @@ export const persistExecutionSystemMessage = async ({
     interactionMoveEnvelope: null,
   });
 };
+
+const persistTerminalChatSupport = async ({
+  userId, sessionId, systemStatus, message,
+}: {
+  userId: string;
+  sessionId: string;
+  systemStatus: UserSafeExecutionStatus;
+  message: string;
+}) => prisma.$transaction(async (tx) => {
+  const turnId = systemStatus.turnId;
+  const source = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "ChatMessage"
+    WHERE "id" = ${turnId} AND "userId" = ${userId} AND "sessionId" = ${sessionId}
+      AND "role" = 'USER' AND "contentDeletedAt" IS NULL
+      AND "status" IN ('SAVED', 'REWRITTEN', 'FALLBACK')
+    FOR SHARE
+  `;
+  if (!source.length) return null;
+  await tx.chatMessage.createMany({
+    data: [{
+      id: `${terminalChatSupportPrefix}${turnId}`,
+      sessionId, userId, replyToMessageId: turnId,
+      role: MessageRole.SYSTEM,
+      status: MessageStatus.FALLBACK,
+      content: message,
+      interactionMetadata: { schemaVersion: 1, kind: "chat_terminal_support", turnId },
+    }],
+    skipDuplicates: true,
+  });
+  const saved = await tx.chatMessage.findUnique({ where: { replyToMessageId: turnId }, select: recoveryApologyMessageSelect });
+  if (!saved || saved.userId !== userId || saved.sessionId !== sessionId) return null;
+  const presentation = presentTerminalChatSupport(saved);
+  return presentation.supportFromAssistant ? {
+    ...serializeMessage({ ...saved, aiGenerationId: null }), ...presentation,
+  } : null;
+});
 
 const saveGeneration = async ({
   userId,
@@ -382,6 +433,7 @@ export const commitValidatedAssistantMessage = async ({
       where: { replyToMessageId },
       select,
     });
+    if (message.role === MessageRole.SYSTEM) throw new Error("This chat turn already has a terminal support response.");
     if (publication && (message.sessionId !== sessionId || message.userId !== userId ||
         message.replyToMessageId !== replyToMessageId || message.role !== MessageRole.ASSISTANT ||
         message.contentDeletedAt !== null || !message.content.trim() ||
@@ -566,7 +618,7 @@ export const createReviewedChatReply = async ({
   | {
       outcome: "failed";
       systemStatus: UserSafeExecutionStatus;
-      systemMessage?: ReturnType<typeof serializeMessage>;
+      systemMessage?: ReturnType<typeof serializeMessage> & ReturnType<typeof presentTerminalChatSupport>;
       debugTrace?: AiDebugTrace;
       execution: ChatExecutionTrace;
     }
@@ -595,6 +647,10 @@ export const createReviewedChatReply = async ({
   const publicationOnly = Boolean(reply.execution.publication);
   const debugTrace = publicationOnly || supervision ? undefined : reply.debugTrace;
   const publishable = (!supervision || publicationOnly) && isExecutionPublishable(reply.execution, reply.generation.text);
+  const terminalSupport = !publishable && supervision && reply.execution.conversationId === sessionId &&
+      reply.execution.turnId === currentTurnId
+    ? selectChatFailureSupport(reply.execution, { currentTurnId, currentUserMessage: userMessage, recentMessages })
+    : null;
   try {
     const attemptedGenerations = reply.generationAttempts.length
       ? reply.generationAttempts
@@ -624,11 +680,22 @@ export const createReviewedChatReply = async ({
 
     if (!publishable) {
       const systemStatus = toUserSafeExecutionStatus(reply.execution);
-      const systemMessage = supervision ? undefined : await persistExecutionSystemMessage({
-        userId,
-        sessionId,
-        systemStatus,
-      });
+      if (supervision) {
+        const systemMessage = terminalSupport
+          ? await persistTerminalChatSupport({ userId, sessionId, systemStatus, message: terminalSupport.message })
+          : null;
+        return {
+          outcome: "failed",
+          systemStatus: {
+            ...systemStatus, retryable: false,
+            message: systemMessage?.content ?? "这次回复没有完成。",
+            ...(systemMessage?.supportFromAssistant ? { supportFromAssistant: true } : {}),
+          },
+          systemMessage: systemMessage ?? undefined,
+          execution: reply.execution,
+        };
+      }
+      const systemMessage = await persistExecutionSystemMessage({ userId, sessionId, systemStatus });
       return {
         outcome: "failed",
         systemStatus,
@@ -714,9 +781,12 @@ export const createReviewedChatReply = async ({
       committedMessageId: undefined,
     };
     if (debugTrace) debugTrace.execution = execution;
+    const systemStatus = toUserSafeExecutionStatus(execution);
     return {
       outcome: "failed",
-      systemStatus: toUserSafeExecutionStatus(execution),
+      systemStatus: supervision ? {
+        ...systemStatus, message: terminalSupport?.message ?? "对不起，这次我没能答上。", retryable: false,
+      } : systemStatus,
       debugTrace,
       execution,
     };

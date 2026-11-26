@@ -4,6 +4,7 @@ import { MessageStatus } from "@prisma/client";
 import { failFromError, ok } from "@/lib/api-response";
 import { requireUser } from "@/lib/auth";
 import { AppError } from "@/lib/errors";
+import { excludeTerminalChatSupport } from "@/lib/chat-terminal-support";
 import { prisma } from "@/lib/prisma";
 
 export async function GET(request: NextRequest) {
@@ -23,6 +24,7 @@ export async function GET(request: NextRequest) {
     const items = await prisma.chatMessage.findMany({
       where: {
         userId: user.id,
+        ...excludeTerminalChatSupport,
         status: { not: MessageStatus.BLOCKED },
         content: {
           contains: query,

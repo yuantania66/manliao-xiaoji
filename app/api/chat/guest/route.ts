@@ -14,6 +14,7 @@ import {
 } from "@/conversation-os";
 import { createChatReply } from "@/services/ai/chatOrchestrationService";
 import { isExecutionPublishable, toUserSafeExecutionStatus } from "@/services/ai/chatExecutionLifecycle";
+import { selectChatFailureSupport } from "@/services/ai/chatFailureSupport";
 import { AiConversationMessage, AiJudgeResult } from "@/services/ai/types";
 
 type GuestRateLimitRecord = {
@@ -184,9 +185,21 @@ export async function POST(request: NextRequest) {
             ),
           });
         }
+        const status = toUserSafeExecutionStatus(reply.execution);
+        const support = managed && publicationOnly && reply.execution.conversationId === conversationId && reply.execution.turnId === turnId
+          ? selectChatFailureSupport(reply.execution, { currentTurnId: turnId, currentUserMessage: content, recentMessages })
+          : null;
+        if (support) return {
+          status: "failed",
+          systemStatus: { ...status, message: support.message, retryable: false, supportFromAssistant: true },
+          systemMessage: {
+            id: `guest-chat-support:${turnId}`, role: "system", content: support.message,
+            createdAt: new Date().toISOString(), supportFromAssistant: true,
+          },
+        };
         return {
           status: "failed",
-          systemStatus: toUserSafeExecutionStatus(reply.execution),
+          systemStatus: publicationOnly ? { ...status, message: "这次回复没有完成。", retryable: false } : status,
           debugTrace,
         };
       }

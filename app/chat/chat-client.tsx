@@ -42,9 +42,10 @@ import { isProactiveGreetingPromptVersion } from "@/lib/proactive-greeting";
 
 type Message = {
   id: string;
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "system";
   text: string;
   createdAt: string;
+  supportFromAssistant?: true;
   promptVersion?: string | null;
   interactionMoveEnvelope?: CommittedAssistantMoveEnvelopeV1 | null;
   debugTrace?: AiDebugTrace;
@@ -287,6 +288,7 @@ type ChatMessageResponse = {
   role: "user" | "assistant" | "system";
   content: string;
   createdAt?: string;
+  supportFromAssistant?: true;
   promptVersion?: string | null;
   interactionMoveEnvelope?: CommittedAssistantMoveEnvelopeV1 | null;
 };
@@ -383,7 +385,7 @@ const formatMessageDate = (value: string) =>
   }).format(new Date(value));
 
 const shouldShowMessageTime = (message: Message, previous?: Message) => {
-  if (!previous) return true;
+  if (!previous || message.supportFromAssistant) return true;
   return (
     new Date(message.createdAt).getTime() - new Date(previous.createdAt).getTime() >
     5 * 60 * 1000
@@ -467,17 +469,30 @@ const formatEngineDetails = (trace: AiDebugTrace) => {
   ].join("\n");
 };
 
+const toSupportMessage = (item?: ChatMessageResponse): Message | null =>
+  item?.role === "system" && item.supportFromAssistant === true && item.id && typeof item.content === "string" && item.content.trim() &&
+    typeof item.createdAt === "string" && Number.isFinite(Date.parse(item.createdAt))
+    ? { id: item.id, role: "system", text: item.content, createdAt: item.createdAt, supportFromAssistant: true }
+    : null;
+
 const toMessages = (items: ChatMessageResponse[]): Message[] =>
-  items
-    .filter((item) => item.role === "user" || item.role === "assistant")
-    .map((item) => ({
+  items.flatMap((item): Message[] => {
+    if (item.role !== "user" && item.role !== "assistant") {
+      const support = toSupportMessage(item);
+      return support ? [support] : [];
+    }
+    return [{
       id: item.id,
-      role: item.role as "user" | "assistant",
+      role: item.role,
       text: item.content,
       createdAt: item.createdAt ?? new Date().toISOString(),
       promptVersion: item.promptVersion,
       interactionMoveEnvelope: item.interactionMoveEnvelope,
-    }));
+    }];
+  });
+
+const appendSupportMessage = (messages: Message[], support: Message | null): Message[] =>
+  support ? [...messages.filter((message) => message.id !== support.id), support] : messages;
 
 const getChatCacheKey = () => {
   const auth = getStoredAuth();
@@ -579,7 +594,7 @@ const createGuestGreetingMessage = async ({
         auth: false,
         body: {
           kind,
-          recentMessages: recentMessages.slice(-6).map((message) => ({
+          recentMessages: recentMessages.filter((message) => message.role !== "system").slice(-6).map((message) => ({
             id: message.id,
             role: message.role,
             content: message.text,
@@ -1169,6 +1184,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         const data = await apiRequest<{
           status: "committed" | "failed";
           assistantMessage?: ChatMessageResponse;
+          systemMessage?: ChatMessageResponse;
           systemStatus?: ExecutionSystemStatus;
           debugTrace?: AiDebugTrace;
         }>("/api/chat/guest", {
@@ -1178,7 +1194,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
             content: text,
             turnId: optimisticId,
             debugTrace: showAiDebugTrace,
-            recentMessages: messages.slice(-24).map((message) => ({
+            recentMessages: messages.filter((message) => message.role !== "system").slice(-24).map((message) => ({
               id: message.id,
               role: message.role,
               content: message.text,
@@ -1193,23 +1209,21 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         }
         if (!isCurrentSessionResult()) return;
         if (data.status === "failed" || !data.assistantMessage) {
+          const support = toSupportMessage(data.systemMessage);
           setMessages((current) => {
-            const next = current.filter((message) => message.id !== pendingAssistantId);
+            const next = appendSupportMessage(current.filter((message) => message.id !== pendingAssistantId), support);
             writeGuestMessages(next);
             return next;
           });
           setTypingMessageIds((current) => current.filter((id) => id !== pendingAssistantId));
-          if (data.systemStatus) {
-            const nextStatus = {
+          applyTurnCompletionResult("guest-submit-failure", resultAuthority, {
+            executionStatus: !support && data.systemStatus ? {
               ...data.systemStatus,
               inputText: text,
               isGuest: true,
               authority: resultAuthority,
-            };
-            applyTurnCompletionResult("guest-submit-failure", resultAuthority, {
-              executionStatus: nextStatus,
-            });
-          }
+            } : null,
+          });
           return;
         }
         applyTurnCompletionResult("guest-submit-success", resultAuthority, {
@@ -1246,6 +1260,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         status: "committed" | "failed";
         userMessage: ChatMessageResponse;
         assistantMessage?: ChatMessageResponse;
+        systemMessage?: ChatMessageResponse;
         systemStatus?: ExecutionSystemStatus;
         debugTrace?: AiDebugTrace;
       }>(`/api/chat/sessions/${sessionId}/messages`, {
@@ -1254,8 +1269,9 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
       });
       if (!isCurrentSessionResult()) return;
       if (data.status === "failed" || !data.assistantMessage) {
+        const support = toSupportMessage(data.systemMessage);
         setTypingMessageIds((current) => current.filter((id) => id !== pendingAssistantId));
-        setMessages((current) => [
+        setMessages((current) => appendSupportMessage([
           ...current.filter(
             (message) => message.id !== optimisticId && message.id !== pendingAssistantId
           ),
@@ -1265,18 +1281,15 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
             text: data.userMessage.content,
             createdAt: data.userMessage.createdAt ?? now,
           },
-        ]);
-        if (data.systemStatus) {
-          const nextStatus = {
+        ], support));
+        applyTurnCompletionResult("auth-submit-failure", resultAuthority, {
+          executionStatus: !support && data.systemStatus ? {
             ...data.systemStatus,
             inputText: text,
             isGuest: false,
             authority: resultAuthority,
-          };
-          applyTurnCompletionResult("auth-submit-failure", resultAuthority, {
-            executionStatus: nextStatus,
-          });
-        }
+          } : null,
+        });
         return;
       }
       applyTurnCompletionResult("auth-submit-success", resultAuthority, {
@@ -1381,6 +1394,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         const data = await apiRequest<{
           status: "committed" | "failed";
           assistantMessage?: ChatMessageResponse;
+          systemMessage?: ChatMessageResponse;
           systemStatus?: ExecutionSystemStatus;
           debugTrace?: AiDebugTrace;
         }>("/api/chat/guest", {
@@ -1392,7 +1406,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
             retry: true,
             debugTrace: showAiDebugTrace,
             recentMessages: messages
-              .filter((message) => message.id !== pending.turnId)
+              .filter((message) => message.role !== "system" && message.id !== pending.turnId)
               .slice(-24)
               .map((message) => ({
                 id: message.id,
@@ -1407,7 +1421,15 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
         if (!showAiDebugTrace) incrementGuestAiUsage();
         if (!isCurrentSessionResult()) return;
         if (data.status === "failed" || !data.assistantMessage) {
-          const nextStatus = {
+          const support = toSupportMessage(data.systemMessage);
+          if (support) {
+            setMessages((current) => {
+              const next = appendSupportMessage(current, support);
+              writeGuestMessages(next);
+              return next;
+            });
+          }
+          const nextStatus = support ? null : {
             ...(data.systemStatus ?? pending),
             inputText: pending.inputText,
             isGuest: true,
@@ -1446,6 +1468,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
       const data = await apiRequest<{
         status: "committed" | "failed";
         assistantMessage?: ChatMessageResponse;
+        systemMessage?: ChatMessageResponse;
         systemStatus?: ExecutionSystemStatus;
         debugTrace?: AiDebugTrace;
       }>(`/api/chat/sessions/${sessionId}/messages`, {
@@ -1454,7 +1477,9 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
       });
       if (!isCurrentSessionResult()) return;
       if (data.status === "failed" || !data.assistantMessage) {
-        const nextStatus = {
+        const support = toSupportMessage(data.systemMessage);
+        if (support) setMessages((current) => appendSupportMessage(current, support));
+        const nextStatus = support ? null : {
           ...(data.systemStatus ?? pending),
           inputText: pending.inputText,
           isGuest: false,
@@ -1627,7 +1652,7 @@ function ChatContent({ initialChat }: { initialChat: InitialChatData }) {
                   className={
                     message.role === "user"
                       ? "ml-auto max-w-[274px] rounded-[18px] bg-[var(--sage)] px-3.5 py-3 text-[13px] leading-[22px] text-[var(--card-warm)]"
-                      : "mr-auto max-w-[306px] rounded-[18px] bg-[var(--card-warm)] px-3.5 py-3 text-[13px] leading-[22px] text-[var(--body)]"
+                      : `mr-auto max-w-[306px] rounded-[18px] bg-[var(--card-warm)] px-3.5 py-3 text-[13px] leading-[22px] text-[var(--body)]${message.supportFromAssistant ? " whitespace-pre-wrap break-words" : ""}`
                   }
                 >
                   {message.text}

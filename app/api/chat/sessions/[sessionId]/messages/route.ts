@@ -5,9 +5,10 @@ import { failFromError, ok } from "@/lib/api-response";
 import { requireUser } from "@/lib/auth";
 import { extractCommittedAssistantMoveEnvelope } from "@/conversation-os";
 import { AppError } from "@/lib/errors";
+import { terminalChatSupportVisibility } from "@/lib/chat-terminal-support";
 import { prisma } from "@/lib/prisma";
 import { parsePagination, requireNonEmptyString } from "@/lib/validation";
-import { createReviewedChatReply, presentRecoveryApology, recoveryApologyMessageSelect } from "@/services/ai/chatReplyService";
+import { createReviewedChatReply, presentRecoveryApology, presentTerminalChatSupport, recoveryApologyMessageSelect } from "@/services/ai/chatReplyService";
 import { isCommittedPublicationOnly } from "@/services/ai/chatExecutionLifecycle";
 import { ensureProactiveChatGreeting } from "@/services/chat/proactiveGreetingService";
 import { extractExperienceFromChatMessage } from "@/services/experience/experienceExtractorService";
@@ -71,20 +72,18 @@ const readStoredTurnResult = async (sessionId: string, userId: string, turnId: s
       OR: [
         { id: turnId, role: MessageRole.USER },
         { replyToMessageId: turnId, role: MessageRole.ASSISTANT },
+        { replyToMessageId: turnId, role: MessageRole.SYSTEM },
         { id: `system-status:${turnId}`, role: MessageRole.SYSTEM, status: MessageStatus.FALLBACK },
       ],
     },
-    select: {
-      ...recoveryApologyMessageSelect,
-      interactionMetadata: true,
-    },
+    select: recoveryApologyMessageSelect,
   });
   const userMessage = messages.find((message) => message.role === MessageRole.USER && message.content.trim());
   const assistantMessage = userMessage
     ? messages.find((message) => message.role === MessageRole.ASSISTANT && message.content.trim())
     : undefined;
   const systemMessage = userMessage && !assistantMessage
-    ? messages.find((message) => {
+    ? messages.find((message) => presentTerminalChatSupport(message).supportFromAssistant) ?? messages.find((message) => {
         const metadata = message.interactionMetadata;
         return message.role === MessageRole.SYSTEM && message.content.trim() &&
           metadata && typeof metadata === "object" && !Array.isArray(metadata) &&
@@ -98,6 +97,7 @@ const readStoredTurnResult = async (sessionId: string, userId: string, turnId: s
     status: message.status.toLowerCase(),
     createdAt: message.createdAt.toISOString(),
     ...presentRecoveryApology(message),
+    ...presentTerminalChatSupport(message),
   } : null;
   return {
     status: userMessage
@@ -139,6 +139,7 @@ export async function GET(
       userId: user.id,
       contentDeletedAt: null,
       status: { in: COMMITTED_MESSAGE_STATUSES },
+      ...terminalChatSupportVisibility(user.id, sessionId),
     };
     const beforeMessage = before
       ? await prisma.chatMessage.findFirst({
@@ -189,6 +190,7 @@ export async function GET(
           item.aiGeneration?.executionTrace
         ),
         ...presentRecoveryApology(item),
+        ...presentTerminalChatSupport(item),
       })),
       page: pagination.page,
       pageSize: pagination.pageSize,
@@ -233,6 +235,7 @@ export async function POST(
             sessionId,
             userId: user.id,
             role: MessageRole.USER,
+            contentDeletedAt: null,
             status: { in: COMMITTED_MESSAGE_STATUSES },
           },
           select: {
@@ -254,6 +257,7 @@ export async function POST(
             sessionId,
             userId: user.id,
             role: MessageRole.USER,
+            contentDeletedAt: null,
             status: { in: COMMITTED_MESSAGE_STATUSES },
           },
           select: {
@@ -277,6 +281,21 @@ export async function POST(
         })
       : null;
     if (existingCommittedReply) {
+      if (existingCommittedReply.role === MessageRole.SYSTEM) {
+        const stored = await readStoredTurnResult(sessionId, user.id, sourceMessageForHistory!.id);
+        if (!stored.systemMessage?.supportFromAssistant || !stored.userMessage) {
+          throw new AppError("NOT_FOUND", "可用的回复不存在", 404);
+        }
+        return ok({
+          status: "failed",
+          userMessage: stored.userMessage,
+          systemMessage: stored.systemMessage,
+          systemStatus: {
+            type: "system_status", code: "PROVIDER_ERROR", retryable: false, turnId: stored.turnId,
+            message: stored.systemMessage.content, supportFromAssistant: true,
+          },
+        });
+      }
       const publicationOnly = isCommittedPublicationOnly(existingCommittedReply.aiGeneration?.executionTrace);
       if (publicationOnly && (existingCommittedReply.userId !== user.id || existingCommittedReply.sessionId !== sessionId ||
           existingCommittedReply.role !== MessageRole.ASSISTANT || existingCommittedReply.contentDeletedAt !== null ||
@@ -494,6 +513,19 @@ export async function POST(
     });
 
     if (reviewedReply.outcome === "failed") {
+      if (!reviewedReply.systemMessage) {
+        const stored = await readStoredTurnResult(sessionId, user.id, message.id).catch(() => null);
+        if (stored?.status === "not_found") throw new AppError("NOT_FOUND", "聊天消息不存在", 404);
+        if (stored?.status === "committed") return ok({
+          status: "committed", userMessage: stored.userMessage, assistantMessage: stored.assistantMessage,
+        });
+        if (stored?.systemMessage?.supportFromAssistant) return ok({
+          status: "failed", userMessage: stored.userMessage, systemMessage: stored.systemMessage,
+          systemStatus: {
+            ...reviewedReply.systemStatus, retryable: false, message: stored.systemMessage.content, supportFromAssistant: true,
+          },
+        });
+      }
       return ok(
         {
           status: "failed",

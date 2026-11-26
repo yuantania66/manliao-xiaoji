@@ -18,13 +18,21 @@ const {
 const PENDING_POLL_LIMIT = 6;
 const PENDING_POLL_INTERVAL_MS = 5000;
 const pendingOwner = (authority) => authority && authority.identity ? `authenticated:${authority.identity.userId}` : "";
-const hasRecoveryApology = (message) => message.role === "assistant" && message.recoveryApology === true &&
-  typeof message.createdAt === "string" && Number.isFinite(Date.parse(message.createdAt));
+const hasServerMessageTime = (message) => typeof message.createdAt === "string" && Number.isFinite(Date.parse(message.createdAt));
+const hasRecoveryApology = (message) => message.role === "assistant" && message.recoveryApology === true && hasServerMessageTime(message);
+const hasAssistantSupport = (message) => message.role === "system" && message.supportFromAssistant === true && hasServerMessageTime(message);
+const systemMessageForView = (message) => message && message.id && message.content
+  ? {
+      id: message.id, role: "system", text: message.content, createdAt: message.createdAt || nowIso(),
+      ...(hasAssistantSupport(message) ? { supportFromAssistant: true } : {})
+    }
+  : null;
 const remoteMessages = (data) => sortByTime(Array.from(new Map([...(data.items || []),
   ...Object.values(data.turnResult || {}).filter((item) => item && item.id && item.content)
 ].map((item) => [item.id, withTimeLabel({
   id: item.id, role: item.role, text: item.content, createdAt: item.createdAt,
-  ...(hasRecoveryApology(item) ? { showRecoveryApology: true } : {})
+  ...(hasRecoveryApology(item) ? { showRecoveryApology: true } : {}),
+  ...(hasAssistantSupport(item) ? { supportFromAssistant: true } : {})
 })])).values()));
 
 const TIME_DIVIDER_GAP = 3 * 60 * 1000;
@@ -77,7 +85,7 @@ const shouldShowTimeDivider = (message, previousMessage) => {
 const applyTimeDividers = (messages) =>
   messages.map((message, index) => ({
     ...message,
-    timeLabel: message.showRecoveryApology || shouldShowTimeDivider(message, messages[index - 1])
+    timeLabel: message.showRecoveryApology || hasAssistantSupport(message) || shouldShowTimeDivider(message, messages[index - 1])
       ? formatTimeDivider(message.createdAt)
       : ""
   }));
@@ -876,14 +884,7 @@ Page({
         if (data.userMessage.id !== turnId) throw new Error("invalid_turn_response");
         if (data.status === "failed") {
           this.stopReplyTiming();
-          const persistedStatus = data.systemMessage && data.systemMessage.id && data.systemMessage.content
-            ? withTimeLabel({
-                id: data.systemMessage.id,
-                role: "system",
-                text: data.systemMessage.content,
-                createdAt: data.systemMessage.createdAt || nowIso()
-              })
-            : null;
+          const persistedStatus = systemMessageForView(data.systemMessage);
           const durableMessages = persistedStatus
             ? reconciled.filter((message) => message.id !== persistedStatus.id).concat(persistedStatus)
             : reconciled;
@@ -986,7 +987,7 @@ Page({
         this.markReplyTiming("responseMs");
         if (data.status === "failed") {
           this.stopReplyTiming();
-          const systemMessage = {
+          const systemMessage = systemMessageForView(data.systemMessage) || {
             id: `system-status:${userMessage.id}`,
             role: "system",
             text: safeReplyFailureText(data),

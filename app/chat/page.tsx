@@ -1,10 +1,12 @@
 import { cookies } from "next/headers";
-import { MessageStatus } from "@prisma/client";
+import { MessageRole, MessageStatus } from "@prisma/client";
 
 import ChatClient, { InitialChatData } from "./chat-client";
 import { extractCommittedAssistantMoveEnvelope } from "@/conversation-os";
 import { hashToken } from "@/lib/auth";
+import { terminalChatSupportRow, terminalChatSupportVisibility } from "@/lib/chat-terminal-support";
 import { prisma } from "@/lib/prisma";
+import { presentTerminalChatSupport, recoveryApologyMessageSelect } from "@/services/ai/chatReplyService";
 import { ensureProactiveChatGreeting } from "@/services/chat/proactiveGreetingService";
 
 type ChatPageProps = {
@@ -66,22 +68,14 @@ const loadInitialChat = async (requestedSessionId?: string): Promise<InitialChat
       where: {
         sessionId: chatSession.id,
         userId: session.user.id,
+        contentDeletedAt: null,
         status: { not: MessageStatus.BLOCKED },
+        OR: [{ role: { in: [MessageRole.USER, MessageRole.ASSISTANT] } }, terminalChatSupportRow],
+        ...terminalChatSupportVisibility(session.user.id, chatSession.id),
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: 51,
-      select: {
-        id: true,
-        role: true,
-        content: true,
-        createdAt: true,
-        aiGeneration: {
-          select: {
-            promptVersion: true,
-            executionTrace: true,
-          },
-        },
-      },
+      select: recoveryApologyMessageSelect,
     });
     const hasMore = newestItems.length > 50;
     const items = newestItems.slice(0, 50).reverse();
@@ -93,18 +87,21 @@ const loadInitialChat = async (requestedSessionId?: string): Promise<InitialChat
       greetingStatus: greetingResult.status === "retryable_failure"
         ? greetingResult.systemStatus
         : null,
-      messages: items
-        .filter((item) => item.role === "USER" || item.role === "ASSISTANT")
-        .map((item) => ({
+      messages: items.flatMap((item) => {
+        const support = presentTerminalChatSupport(item);
+        if (item.role !== "USER" && item.role !== "ASSISTANT" && !support.supportFromAssistant) return [];
+        return [{
           id: item.id,
-          role: item.role.toLowerCase() as "user" | "assistant",
+          role: item.role.toLowerCase() as "user" | "assistant" | "system",
           text: item.content,
           createdAt: item.createdAt.toISOString(),
           promptVersion: item.aiGeneration?.promptVersion ?? null,
           interactionMoveEnvelope: extractCommittedAssistantMoveEnvelope(
             item.aiGeneration?.executionTrace
           ),
-        })),
+          ...support,
+        }];
+      }),
     };
   } catch {
     return null;

@@ -166,6 +166,32 @@ assert.deepEqual(
   storedMessages.map((message) => message.id)
 );
 
+const terminalSupportContent = "合成承接话术。";
+const supportSavedAt = new Date(2026, 7, 27, 2, 0).toISOString();
+let guestSupportSends = 0;
+sendGuestMessageImpl = async ({ turnId, recentMessages }) => {
+  guestSupportSends += 1;
+  assert(recentMessages.every((message) => message.role !== "system" && message.content !== terminalSupportContent));
+  return {
+    status: "failed",
+    systemStatus: { message: terminalSupportContent, retryable: false },
+    systemMessage: { id: `system-status:${turnId}`, role: "system", content: terminalSupportContent, createdAt: supportSavedAt, supportFromAssistant: true }
+  };
+};
+guestReloadPage.sendLocalMessage("第一句合成消息");
+await tick();
+const firstGuestSupport = guestReloadPage.data.messages.find((message) => message.supportFromAssistant);
+assert.equal(firstGuestSupport?.role, "system", "Support presentation must not become an assistant role");
+assert.equal(firstGuestSupport?.createdAt, supportSavedAt);
+assert.equal(firstGuestSupport?.text, terminalSupportContent);
+assert.equal(guestReloadPage.data.isSending, false);
+const guestSupportReopen = createPage();
+guestSupportReopen.loadLocalMessages();
+assert.equal(guestSupportReopen.data.messages.filter((message) => message.id === firstGuestSupport.id && message.supportFromAssistant).length, 1);
+guestSupportReopen.sendLocalMessage("后续合成消息");
+await tick();
+assert.equal(guestSupportSends, 2, "Reopening does not submit another turn");
+
 auth.saveAuth({ token: "fixture-auth", user: { id: "fixture-user" }, expiresAt: "2999-01-01T00:00:00.000Z" });
 let createdSessions = 0;
 const initialHistoryReads = [];
@@ -239,6 +265,7 @@ assert.deepEqual(failedSendPage.data.messages.map((item) => item.id), [
   failedSystemMessage.id
 ]);
 assert.equal(failedSendPage.data.messages[1].role, "system");
+assert.equal(failedSendPage.data.messages[1].supportFromAssistant, undefined);
 assert.equal(failedSendPage.data.isTyping, false);
 assert.equal(failedSendPage.data.replyStatusText, "");
 
@@ -252,6 +279,28 @@ assert.deepEqual(
   failedReloadPage.data.messages.map((item) => [item.id, item.role, item.text]),
   failedSendPage.data.messages.map((item) => [item.id, item.role, item.text])
 );
+
+let loadedSupportTurn;
+sendMessageImpl = async (_sessionId, content, turnId) => {
+  loadedSupportTurn = {
+    turnId,
+    status: "failed",
+    userMessage: { id: turnId, role: "user", content, createdAt: new Date(2026, 7, 27, 1, 59).toISOString() },
+    systemMessage: { id: `system-status:${turnId}`, role: "system", content: terminalSupportContent, createdAt: supportSavedAt, supportFromAssistant: true }
+  };
+  return loadedSupportTurn;
+};
+const assistantSupportPage = createPage();
+assistantSupportPage.data.sessionId = "session-auth";
+assistantSupportPage.sendRemoteMessage("合成的原始话轮");
+await tick();
+assert.equal(assistantSupportPage.data.hasPendingTurn, false);
+assert.equal(assistantSupportPage.data.isSending, false);
+assert.equal(assistantSupportPage.data.replyStatusText, "");
+assert.equal(assistantSupportPage.data.messages[0].text, "合成的原始话轮");
+assert.equal(assistantSupportPage.data.messages[1].role, "system");
+assert.equal(assistantSupportPage.data.messages[1].supportFromAssistant, true);
+assert.equal(assistantSupportPage.data.messages[1].createdAt, supportSavedAt);
 
 sendMessageImpl = async (sessionId, content, turnId) => ({
   status: "committed",
@@ -352,7 +401,7 @@ const historyItems = [settledTurn.userMessage, savedAssistantReply, {
   ...savedAssistantReply, id: "safety-reply", content: "安全回复。", recoveryApology: false
 }, {
   id: "unmarked-reply", role: "assistant", content: "普通历史消息。", createdAt: retryCompletedAt
-}];
+}, loadedSupportTurn.systemMessage];
 try {
   global.Date = class extends originalDate {
     constructor(...args) { super(...(args.length ? args : [chatOpenedAt])); }
@@ -370,6 +419,9 @@ try {
   assert.equal(recovery.timeLabel, "02:00", "Opening at 04:00 shows the server's 02:00 reply time even a minute after the user message");
   assert.equal(recovery.createdAt, retryCompletedAt);
   assert.equal(recovery.text, savedAssistantReply.content);
+  const displayedSupport = browseHistoryPage.data.messages.filter((message) => message.supportFromAssistant);
+  assert.deepEqual(displayedSupport.map(({ id }) => id), [loadedSupportTurn.systemMessage.id]);
+  assert.equal(displayedSupport[0].timeLabel, "02:00", "Terminal support keeps the server's time when reopened at 04:00");
   assert.deepEqual(browseHistoryPage.data.messages.filter((item) => item.showRecoveryApology).map(({ id }) => id), [savedAssistantReply.id]);
   assert.deepEqual(browseHistoryPage.data.messages.filter(({ id }) => id === "safety-reply" || id === "unmarked-reply").map(({ timeLabel }) => timeLabel), ["", ""]);
   assert.equal(unresolvedSendCount, 1, "Opening saved history did not send another POST");
@@ -391,6 +443,26 @@ const startInterruptedSend = async (page) => {
     ...settledTurn, turnId, userMessage: { ...settledTurn.userMessage, id: turnId }
   } };
 };
+
+const interruptedSupportPage = createPage();
+const interruptedSupportResult = await startInterruptedSend(interruptedSupportPage);
+const supportResult = {
+  status: "failed", turnId: interruptedSupportResult.turnResult.turnId,
+  userMessage: interruptedSupportResult.turnResult.userMessage,
+  systemMessage: {
+    ...loadedSupportTurn.systemMessage,
+    id: `system-status:${interruptedSupportResult.turnResult.turnId}`,
+  },
+};
+let supportReadbacks = 0;
+listMessagesImpl = async () => {
+  supportReadbacks += 1;
+  return { items: [supportResult.systemMessage], turnResult: supportResult };
+};
+await Promise.all([interruptedSupportPage.reconcilePendingTurn(), interruptedSupportPage.reconcilePendingTurn()]);
+assert.equal(supportReadbacks, 1);
+assert.equal(interruptedSupportPage.data.hasPendingTurn, false);
+assert.equal(interruptedSupportPage.data.messages.filter((item) => item.id === supportResult.systemMessage.id && item.supportFromAssistant).length, 1);
 
 const offscreenPage = createPage();
 const offscreenResult = await startInterruptedSend(offscreenPage);
@@ -420,5 +492,6 @@ assert.match(chatWxml, /show-scrollbar="\{\{messages\.length > 0\}\}"/);
 assert.match(chatWxml, /wx:if="\{\{isGreetingLoading\}\}"/);
 assert.match(chatWxml, /wx:if="\{\{replyStatusText\}\}"/);
 assert.match(chatWxml, /<view class="message-bubble">\s*<view wx:if="\{\{item\.showRecoveryApology && item\.text\}\}">对不起，刚才回晚了。<\/view>\s*<text wx:for="\{\{item\.parts\}\}"/);
+assert.match(chatWxml, /item\.role === 'system' && !item\.supportFromAssistant \? 'message-system' : 'message-ai'/);
 
 console.log("Miniapp chat release checks passed.");

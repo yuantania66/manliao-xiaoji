@@ -119,7 +119,14 @@ const check = async () => {
         execution: {
           phase: withheld ? "FAILED" : "VALIDATED", planId: "synthetic-plan",
           requestId: "synthetic-request", turnId: args.currentTurnId, conversationId: args.conversationId, attempts: [], transitions: [],
-          ...(withheld ? { failure: { code: "SAFETY_BLOCKED", retryable: false } } : {}),
+          ...(withheld ? {
+            failure: { code: "PROVIDER_ERROR", retryable: false },
+            publication: {
+              version: 1, outcome: "withheld", risk: { route: "ordinary", currentness: "current", subject: "none", evidence: [] },
+              reviews: [], stages: [], elapsedMs: 1,
+              failure: { stage: "generation", reason: "provider_failure", retryable: true },
+            },
+          } : {}),
         },
         generation: { text: withheld ? "这一段候选不能发布" : "合成回复，仅测试路由", promptVersion: "synthetic" },
         finalSource: "safety", judge: { passed: true, riskLevel: "none", issues: [], rewriteRequired: false, reason: "synthetic" },
@@ -190,6 +197,14 @@ const check = async () => {
     assert.equal(withheldPayload.status, "failed");
     assert(!withheldPayload.assistantMessage);
     assert(!JSON.stringify(withheldPayload).includes("这一段候选不能发布"));
+    assert.equal(withheldPayload.systemMessage.supportFromAssistant, true);
+    assert.equal(withheldPayload.systemMessage.role, "system");
+    assert.match(withheldPayload.systemMessage.content, /对不起/u);
+    assert.equal(withheldPayload.systemStatus.retryable, false);
+    const afterWithhold = replyCalls;
+    const repeated = await replyRoute.POST(request({ ...miniBody, turnId: "mini-withheld-turn", content: "合成扣留测试" }, miniHeaders, ""));
+    assert.deepEqual((await repeated.json()).data.systemMessage, withheldPayload.systemMessage);
+    assert.equal(replyCalls, afterWithhold, "Guest reconnect reads the original terminal support and timestamp");
     assert.equal((await replyRoute.POST(request({ ...miniBody, turnId: "mini-withheld-turn", content: "合成扣留测试", retryOfAttempt: 1 }, miniHeaders, ""))).status, 409);
     await replyRoute.POST(request({ ...body, turnId: "last-ip-turn", debugTrace: true }, webHeaders, ""));
     assert.equal((await replyRoute.POST(request({ ...body, turnId: "over-ip-turn", debugTrace: true }, { ...webHeaders, "x-forwarded-for": "192.0.2.100" }, ""))).status, 429, "debug and untrusted proxy headers cannot bypass quota");
