@@ -273,7 +273,29 @@ await tick();
 await tick();
 assert.equal(committedPage.data.messages.filter((item) => item.role === "user").length, 1);
 assert.equal(committedPage.data.messages.filter((item) => item.role === "assistant").length, 1);
+assert.equal(committedPage.data.messages.some((item) => item.showRecoveryApology), false);
 assert.equal(committedPage.data.replyStatusText, "");
+
+const firstSentAt = new Date(2026, 7, 27, 1, 59).toISOString();
+const retryCompletedAt = new Date(2026, 7, 27, 2, 0).toISOString();
+const savedAssistantReply = {
+  id: "recovered-reply", role: "assistant", content: "收到。", recoveryApology: true, createdAt: retryCompletedAt
+};
+sendMessageImpl = async (_sessionId, content, turnId) => ({
+  status: "committed",
+  userMessage: { id: turnId, role: "user", content, createdAt: firstSentAt },
+  assistantMessage: savedAssistantReply
+});
+const committedRecoveryPage = createPage();
+committedRecoveryPage.data.sessionId = "session-auth";
+committedRecoveryPage.sendRemoteMessage("测试");
+await tick();
+await tick();
+assert.equal(committedRecoveryPage.data.hasPendingTurn, false);
+assert.equal(committedRecoveryPage.data.messages.length, 2);
+assert.equal(committedRecoveryPage.data.messages[1].showRecoveryApology, true);
+assert.equal(committedRecoveryPage.data.messages[1].text, savedAssistantReply.content);
+assert.equal(committedRecoveryPage.data.messages[1].createdAt, retryCompletedAt);
 
 let unresolvedTurnId;
 let unresolvedSendCount = 0;
@@ -294,25 +316,109 @@ assert.match(transportFailurePage.data.replyStatusText, /发送状态暂时无�
 assert.equal(transportFailurePage.data.hasPendingTurn, true);
 
 // Simulate the terminal GET envelope to validate the client without calling a server.
+let recoveryReads = 0;
+const settledTurn = {
+  turnId: unresolvedTurnId, status: "committed",
+  userMessage: { id: unresolvedTurnId, role: "user", content: "测试", createdAt: firstSentAt },
+  assistantMessage: savedAssistantReply
+};
 listMessagesImpl = async (sessionId, options) => {
   assert.equal(sessionId, "session-auth");
   assert.deepEqual(options, { historyOnly: true, turnId: unresolvedTurnId });
-  return {
-    items: [], turnResult: {
-      turnId: unresolvedTurnId, status: "committed",
-      userMessage: { id: unresolvedTurnId, role: "user", content: "测试", createdAt: "2026-08-27T00:00:02.000Z" },
-      assistantMessage: { id: "recovered-reply", role: "assistant", content: "收到。", createdAt: "2026-08-27T00:00:03.000Z" }
-    }
-  };
+  recoveryReads += 1;
+  return { items: [], turnResult: settledTurn };
 };
+const applyRecoveredData = transportFailurePage.setData;
+transportFailurePage.setData = (value, callback) => applyRecoveredData(value, callback && (() => setImmediate(callback)));
+const recoveredScrollTargets = [];
+transportFailurePage.scrollToInitialTarget = (target) => recoveredScrollTargets.push(target);
+await Promise.all([transportFailurePage.reconcilePendingTurn(), transportFailurePage.reconcilePendingTurn()]);
 await transportFailurePage.reconcilePendingTurn();
+await tick();
+assert.equal(recoveryReads, 1, "Repeated recovery must not fetch or apologize again");
 assert.equal(unresolvedSendCount, 1, "The recovery path must not resend the user's message");
 assert.equal(transportFailurePage.data.hasPendingTurn, false);
 assert.deepEqual(transportFailurePage.data.messages.map(({ id }) => id), [unresolvedTurnId, "recovered-reply"]);
+assert.equal(transportFailurePage.data.messages[1].showRecoveryApology, true);
+assert.equal(transportFailurePage.data.messages[1].text, "收到。", "The original committed reply remains canonical");
+assert.deepEqual(recoveredScrollTargets, ["chat-bottom"], "Pending clearance must not suppress scrolling to the recovered reply");
+const { readPendingChatTurn } = require("../miniprogram-project/utils/chat-pending.js");
+const owner = "authenticated:fixture-user";
+assert.equal(readPendingChatTurn(owner), null);
+
+const originalDate = Date;
+const chatOpenedAt = new originalDate(2026, 7, 27, 4, 0).getTime();
+const historyItems = [settledTurn.userMessage, savedAssistantReply, {
+  ...savedAssistantReply, id: "safety-reply", content: "安全回复。", recoveryApology: false
+}, {
+  id: "unmarked-reply", role: "assistant", content: "普通历史消息。", createdAt: retryCompletedAt
+}];
+try {
+  global.Date = class extends originalDate {
+    constructor(...args) { super(...(args.length ? args : [chatOpenedAt])); }
+    static now() { return chatOpenedAt; }
+  };
+  listMessagesImpl = async () => ({ items: historyItems });
+  const browseHistoryPage = createPage();
+  browseHistoryPage.loadMessages();
+  await tick();
+  await tick();
+  assert.equal(browseHistoryPage.data.hasPendingTurn, false);
+  assert.deepEqual(browseHistoryPage.data.messages.map(({ id }) => id), historyItems.map(({ id }) => id));
+  const recovery = browseHistoryPage.data.messages.find(({ id }) => id === savedAssistantReply.id);
+  assert.equal(recovery.showRecoveryApology, true, "A saved recovery is rendered with no client pending turn");
+  assert.equal(recovery.timeLabel, "02:00", "Opening at 04:00 shows the server's 02:00 reply time even a minute after the user message");
+  assert.equal(recovery.createdAt, retryCompletedAt);
+  assert.equal(recovery.text, savedAssistantReply.content);
+  assert.deepEqual(browseHistoryPage.data.messages.filter((item) => item.showRecoveryApology).map(({ id }) => id), [savedAssistantReply.id]);
+  assert.deepEqual(browseHistoryPage.data.messages.filter(({ id }) => id === "safety-reply" || id === "unmarked-reply").map(({ timeLabel }) => timeLabel), ["", ""]);
+  assert.equal(unresolvedSendCount, 1, "Opening saved history did not send another POST");
+} finally {
+  global.Date = originalDate;
+}
+
+const startInterruptedSend = async (page) => {
+  let turnId;
+  sendMessageImpl = async (_sessionId, _content, sentTurnId) => {
+    turnId = sentTurnId;
+    throw new Error("fixture network interruption");
+  };
+  page.data.sessionId = "session-auth";
+  page.sendRemoteMessage("测试");
+  await tick();
+  page.stopPendingPolling();
+  return { items: [], turnResult: {
+    ...settledTurn, turnId, userMessage: { ...settledTurn.userMessage, id: turnId }
+  } };
+};
+
+const offscreenPage = createPage();
+const offscreenResult = await startInterruptedSend(offscreenPage);
+offscreenPage.data.sessionId = "different-session";
+const offscreenMessages = [{ id: "different-session-reply", role: "assistant", text: "另一个会话" }];
+offscreenPage.data.messages = offscreenMessages;
+listMessagesImpl = async (sessionId) => {
+  assert.equal(sessionId, "session-auth");
+  return offscreenResult;
+};
+await offscreenPage.reconcilePendingTurn();
+assert.deepEqual(offscreenPage.data.messages, offscreenMessages);
+assert.equal(offscreenPage.data.hasPendingTurn, false);
+
+const staleAccountPage = createPage();
+const staleAccountResult = await startInterruptedSend(staleAccountPage);
+let resolveStaleRead;
+listMessagesImpl = () => new Promise((resolve) => { resolveStaleRead = resolve; });
+const staleRead = staleAccountPage.reconcilePendingTurn();
+auth.saveAuth({ token: "fixture-different-auth", user: { id: "different-user" }, expiresAt: "2999-01-01T00:00:00.000Z" });
+resolveStaleRead(staleAccountResult);
+await staleRead;
+assert.equal(staleAccountPage.data.messages.some((item) => item.role === "assistant" || item.showRecoveryApology), false);
 
 const chatWxml = readFileSync("miniprogram-project/pages/chat/chat.wxml", "utf8");
 assert.match(chatWxml, /show-scrollbar="\{\{messages\.length > 0\}\}"/);
 assert.match(chatWxml, /wx:if="\{\{isGreetingLoading\}\}"/);
 assert.match(chatWxml, /wx:if="\{\{replyStatusText\}\}"/);
+assert.match(chatWxml, /<view class="message-bubble">\s*<view wx:if="\{\{item\.showRecoveryApology && item\.text\}\}">对不起，刚才回晚了。<\/view>\s*<text wx:for="\{\{item\.parts\}\}"/);
 
-console.log("Miniapp guest chat release check passed.");
+console.log("Miniapp chat release checks passed.");

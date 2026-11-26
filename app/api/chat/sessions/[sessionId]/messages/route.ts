@@ -7,7 +7,7 @@ import { extractCommittedAssistantMoveEnvelope } from "@/conversation-os";
 import { AppError } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { parsePagination, requireNonEmptyString } from "@/lib/validation";
-import { createReviewedChatReply } from "@/services/ai/chatReplyService";
+import { createReviewedChatReply, presentRecoveryApology, recoveryApologyMessageSelect } from "@/services/ai/chatReplyService";
 import { isCommittedPublicationOnly } from "@/services/ai/chatExecutionLifecycle";
 import { ensureProactiveChatGreeting } from "@/services/chat/proactiveGreetingService";
 import { extractExperienceFromChatMessage } from "@/services/experience/experienceExtractorService";
@@ -74,7 +74,10 @@ const readStoredTurnResult = async (sessionId: string, userId: string, turnId: s
         { id: `system-status:${turnId}`, role: MessageRole.SYSTEM, status: MessageStatus.FALLBACK },
       ],
     },
-    select: { id: true, role: true, content: true, status: true, createdAt: true, interactionMetadata: true },
+    select: {
+      ...recoveryApologyMessageSelect,
+      interactionMetadata: true,
+    },
   });
   const userMessage = messages.find((message) => message.role === MessageRole.USER && message.content.trim());
   const assistantMessage = userMessage
@@ -94,6 +97,7 @@ const readStoredTurnResult = async (sessionId: string, userId: string, turnId: s
     content: message.content,
     status: message.status.toLowerCase(),
     createdAt: message.createdAt.toISOString(),
+    ...presentRecoveryApology(message),
   } : null;
   return {
     status: userMessage
@@ -165,19 +169,7 @@ export async function GET(
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         skip: beforeMessage ? 0 : pagination.skip,
         take: pagination.take + 1,
-        select: {
-          id: true,
-          role: true,
-          content: true,
-          status: true,
-          createdAt: true,
-          aiGeneration: {
-            select: {
-              promptVersion: true,
-              executionTrace: true,
-            },
-          },
-        },
+        select: recoveryApologyMessageSelect,
       }),
       prisma.chatMessage.count({ where: visibleMessages }),
     ]);
@@ -196,6 +188,7 @@ export async function GET(
         interactionMoveEnvelope: extractCommittedAssistantMoveEnvelope(
           item.aiGeneration?.executionTrace
         ),
+        ...presentRecoveryApology(item),
       })),
       page: pagination.page,
       pageSize: pagination.pageSize,
@@ -280,17 +273,7 @@ export async function POST(
     const existingCommittedReply = sourceMessageForHistory
       ? await prisma.chatMessage.findUnique({
           where: { replyToMessageId: sourceMessageForHistory.id },
-          select: {
-            id: true,
-            userId: true,
-            sessionId: true,
-            role: true,
-            content: true,
-            contentDeletedAt: true,
-            status: true,
-            createdAt: true,
-            aiGeneration: { select: { promptVersion: true, executionTrace: true } },
-          },
+          select: recoveryApologyMessageSelect,
         })
       : null;
     if (existingCommittedReply) {
@@ -320,6 +303,7 @@ export async function POST(
           interactionMoveEnvelope: publicationOnly ? null : extractCommittedAssistantMoveEnvelope(
             existingCommittedReply.aiGeneration?.executionTrace
           ),
+          ...presentRecoveryApology(existingCommittedReply),
         },
       });
     }

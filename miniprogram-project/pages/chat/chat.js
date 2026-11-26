@@ -18,9 +18,14 @@ const {
 const PENDING_POLL_LIMIT = 6;
 const PENDING_POLL_INTERVAL_MS = 5000;
 const pendingOwner = (authority) => authority && authority.identity ? `authenticated:${authority.identity.userId}` : "";
+const hasRecoveryApology = (message) => message.role === "assistant" && message.recoveryApology === true &&
+  typeof message.createdAt === "string" && Number.isFinite(Date.parse(message.createdAt));
 const remoteMessages = (data) => sortByTime(Array.from(new Map([...(data.items || []),
   ...Object.values(data.turnResult || {}).filter((item) => item && item.id && item.content)
-].map((item) => [item.id, withTimeLabel({ id: item.id, role: item.role, text: item.content, createdAt: item.createdAt })])).values()));
+].map((item) => [item.id, withTimeLabel({
+  id: item.id, role: item.role, text: item.content, createdAt: item.createdAt,
+  ...(hasRecoveryApology(item) ? { showRecoveryApology: true } : {})
+})])).values()));
 
 const TIME_DIVIDER_GAP = 3 * 60 * 1000;
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
@@ -72,7 +77,7 @@ const shouldShowTimeDivider = (message, previousMessage) => {
 const applyTimeDividers = (messages) =>
   messages.map((message, index) => ({
     ...message,
-    timeLabel: shouldShowTimeDivider(message, messages[index - 1])
+    timeLabel: message.showRecoveryApology || shouldShowTimeDivider(message, messages[index - 1])
       ? formatTimeDivider(message.createdAt)
       : ""
   }));
@@ -430,6 +435,10 @@ Page({
       return this.pendingReadFlight.promise;
     }
     this.stopPendingPolling();
+    const loadGeneration = this.loadGeneration;
+    const messageRevision = this.messageRevision;
+    const isCurrentView = () => this.isCurrentAuthenticatedPageAuthority(authority) &&
+      this.loadGeneration === loadGeneration && this.messageRevision === messageRevision;
     const isCurrent = () => {
       const current = readPendingChatTurn(pendingOwner(authority));
       return this.isCurrentAuthenticatedPageAuthority(authority) && current &&
@@ -445,7 +454,9 @@ Page({
         (result.status === "committed" && result.assistantMessage && result.assistantMessage.content ||
           result.status === "failed" && result.systemMessage && result.systemMessage.content);
       // Keep the inspected history session visible when querying another session's pending turn.
-      if (authority.sessionId === pending.sessionId) this.showRemoteMessages(data, isCurrent, terminal ? null : pending);
+      if (authority.sessionId === pending.sessionId) {
+        this.showRemoteMessages(data, terminal ? isCurrentView : isCurrent, terminal ? null : pending);
+      }
       if (terminal) {
         clearPendingChatTurn(pending);
         this.setData({ hasPendingTurn: false, isReconcilingTurn: false, isSending: false, isTyping: false,
@@ -896,7 +907,8 @@ Page({
           id: data.assistantMessage.id,
           role: "assistant",
           text: data.assistantMessage.content,
-          createdAt: data.assistantMessage.createdAt || nowIso()
+          createdAt: data.assistantMessage.createdAt || nowIso(),
+          ...(hasRecoveryApology(data.assistantMessage) ? { showRecoveryApology: true } : {})
         };
         const assistantPlaceholder = withTimeLabel({
           ...assistantMessage,

@@ -59,7 +59,7 @@ async function main() {
   process.env.HILL_HELPING_ORDINARY_HANDOFF = "false";
   const { workAsyncStorage } = await import("next/dist/server/app-render/work-async-storage.external.js");
   const { NextRequest } = await import("next/server");
-  const { POST } = await import("../app/api/chat/sessions/[sessionId]/messages/route");
+  const { GET, POST } = await import("../app/api/chat/sessions/[sessionId]/messages/route");
   const { prisma } = await import("../lib/prisma");
   const { createSession } = await import("../lib/auth");
   const { runChatReplyEvaluationBatch } = await import("../services/ai/chatReplyEvaluationBatch");
@@ -190,6 +190,16 @@ async function main() {
       }
       if (replay) {
         const count = calls.length;
+        const recovered = await GET(new NextRequest(
+          `http://localhost/api/chat/sessions/${session.id}/messages?historyOnly=1&turnId=${turnId}`,
+          { headers: { authorization: `Bearer ${token}` } },
+        ), { params: Promise.resolve({ sessionId: session.id }) });
+        assert.equal(recovered.status, 200);
+        const { data: { turnResult } } = await recovered.json();
+        assert.notEqual(turnResult.assistantMessage.recoveryApology, true, "A routine committed reply has no server retry apology");
+        assert.equal(turnResult.assistantMessage.id, payload.data.assistantMessage.id);
+        assert.equal(turnResult.assistantMessage.content, ordinaryReply);
+        assert.equal(calls.length, count, "A stored-turn lookup does not generate again");
         const again = await send(session.id, token, turnId, content);
         assert.equal(again.payload.data.assistantMessage.id, payload.data.assistantMessage.id, "Replay the first committed result");
         assert.equal(calls.length, count, "Retrying the same turn must not make any more Qwen calls");

@@ -34,6 +34,7 @@ import { createRawMemoryFromChatMessage } from "@/services/memory/rawMemoryServi
 import { StructuredRagContext } from "@/services/understanding/understandingTypes";
 import {
   isCommittedPublicationOnly,
+  isCommittedRecoveredOrdinaryReply,
   isExecutionPublishable,
   toUserSafeExecutionStatus,
   type ChatExecutionTrace,
@@ -100,6 +101,45 @@ const loadMemoryContext = async ({
   }
 
   return null;
+};
+
+export const recoveryApologyMessageSelect = {
+  id: true,
+  userId: true,
+  sessionId: true,
+  replyToMessageId: true,
+  role: true,
+  content: true,
+  contentDeletedAt: true,
+  status: true,
+  createdAt: true,
+  replyToMessage: { select: {
+    id: true, userId: true, sessionId: true, role: true, status: true, contentDeletedAt: true,
+  } },
+  aiGeneration: { select: {
+    userId: true, sessionId: true, sourceType: true, sourceId: true, turnId: true, status: true,
+    requestId: true, attemptId: true, outputText: true, executionTrace: true, promptVersion: true,
+  } },
+} satisfies Prisma.ChatMessageSelect;
+
+type RecoveryApologyMessage = Prisma.ChatMessageGetPayload<{ select: typeof recoveryApologyMessageSelect }>;
+
+export const presentRecoveryApology = (message: RecoveryApologyMessage): { recoveryApology?: true } => {
+  const { aiGeneration, replyToMessage } = message;
+  if (message.role !== MessageRole.ASSISTANT || message.status !== MessageStatus.SAVED ||
+      message.contentDeletedAt !== null || !message.content.trim() || !replyToMessage || !aiGeneration ||
+      replyToMessage.role !== MessageRole.USER || replyToMessage.id !== message.replyToMessageId ||
+      replyToMessage.sessionId !== message.sessionId || replyToMessage.userId !== message.userId ||
+      replyToMessage.contentDeletedAt !== null || (replyToMessage.status !== MessageStatus.SAVED &&
+      replyToMessage.status !== MessageStatus.REWRITTEN && replyToMessage.status !== MessageStatus.FALLBACK) ||
+      aiGeneration.userId !== message.userId || aiGeneration.sessionId !== message.sessionId ||
+      aiGeneration.sourceType !== AiSourceType.CHAT || aiGeneration.sourceId !== replyToMessage.id ||
+      aiGeneration.turnId !== replyToMessage.id || aiGeneration.status !== AiGenerationStatus.GENERATED ||
+      aiGeneration.outputText !== message.content || !aiGeneration.requestId || !aiGeneration.attemptId) return {};
+  return isCommittedRecoveredOrdinaryReply(aiGeneration.executionTrace, {
+    conversationId: message.sessionId, turnId: replyToMessage.id, messageId: message.id,
+    requestId: aiGeneration.requestId, attemptId: aiGeneration.attemptId, content: message.content,
+  }) ? { recoveryApology: true } : {};
 };
 
 const serializeMessage = (message: {
@@ -283,23 +323,9 @@ export const commitValidatedAssistantMessage = async ({
     throw new Error("Validated execution turn does not match the Assistant reply target.");
   }
   const select = {
-    id: true,
-    userId: true,
-    sessionId: true,
-    replyToMessageId: true,
-    role: true,
-    content: true,
-    contentDeletedAt: true,
-    status: true,
+    ...recoveryApologyMessageSelect,
     aiGenerationId: true,
-    aiGeneration: {
-      select: {
-        promptVersion: true,
-        executionTrace: true,
-      },
-    },
     interactionMetadata: true,
-    createdAt: true,
   } satisfies Prisma.ChatMessageSelect;
   let created = false;
   const savedMessage = await prisma.$transaction(async (tx) => {
@@ -374,6 +400,7 @@ export const commitValidatedAssistantMessage = async ({
       });
     }
     let interactionMoveEnvelope: CommittedAssistantMoveEnvelopeV1 | null = null;
+    let savedAiGeneration = message.aiGeneration;
     if (created) {
       if (envelopeOrigin === "response_plan" && interactionMetadata) {
         interactionMoveEnvelope = buildResponsePlanAssistantMoveEnvelope({
@@ -443,24 +470,21 @@ export const commitValidatedAssistantMessage = async ({
         committedMessageId: message.id,
         ...(interactionMoveEnvelope ? { interactionMoveEnvelope } : {}),
       };
+      const executionTrace = (interactionMoveEnvelope
+        ? attachCommittedAssistantMoveEnvelope(committedExecution, interactionMoveEnvelope)
+        : committedExecution) as unknown as Prisma.JsonObject;
       await tx.aiGeneration.update({
         where: { id: aiGenerationId },
-        data: {
-          executionTrace: (interactionMoveEnvelope
-            ? attachCommittedAssistantMoveEnvelope(
-                committedExecution,
-                interactionMoveEnvelope
-              )
-            : committedExecution) as unknown as Prisma.InputJsonValue,
-        },
+        data: { executionTrace },
       });
+      if (savedAiGeneration) savedAiGeneration = { ...savedAiGeneration, executionTrace };
     } else {
       interactionMoveEnvelope = extractCommittedAssistantMoveEnvelope(
         message.aiGeneration?.executionTrace
       );
     }
 
-    return { ...message, interactionMoveEnvelope };
+    return { ...message, aiGeneration: savedAiGeneration, interactionMoveEnvelope };
   });
 
   if (created) {
@@ -532,7 +556,7 @@ export const createReviewedChatReply = async ({
 }): Promise<
   | {
       outcome: "committed";
-      assistantMessage: ReturnType<typeof serializeMessage>;
+      assistantMessage: ReturnType<typeof serializeMessage> & ReturnType<typeof presentRecoveryApology>;
       judge: AiJudgeResult & { judgeModel: string; promptVersion: string };
       rewriteAttempted: boolean;
       fallbackUsed: boolean;
@@ -664,7 +688,7 @@ export const createReviewedChatReply = async ({
 
     return {
       outcome: "committed",
-      assistantMessage: serializeMessage(assistantMessage),
+      assistantMessage: { ...serializeMessage(assistantMessage), ...presentRecoveryApology(assistantMessage) },
       judge: reply.judge,
       rewriteAttempted: reply.rewriteAttempted,
       fallbackUsed: reply.fallbackUsed,

@@ -105,6 +105,34 @@ export const isCommittedPublicationOnly = (trace: unknown): boolean => {
     "outcome" in publication && (publication.outcome === "ordinary" || publication.outcome === "safety_checked"));
 };
 
+/** The caller must bind this server-persisted generation to the owned message. */
+export const isCommittedRecoveredOrdinaryReply = (
+  trace: unknown,
+  expected: { conversationId: string; turnId: string; messageId: string; requestId: string; attemptId: string; content: string },
+): boolean => {
+  if (!trace || typeof trace !== "object" || Array.isArray(trace)) return false;
+  const execution = trace as Partial<ChatExecutionTrace>;
+  if (execution.phase !== "COMMITTED" || execution.failure !== undefined || execution.planPreflight?.passed !== true ||
+      execution.conversationId !== expected.conversationId || execution.turnId !== expected.turnId ||
+      execution.committedMessageId !== expected.messageId || execution.requestId !== expected.requestId ||
+      !Array.isArray(execution.attempts) || execution.attempts.length !== 1) return false;
+
+  const winner = execution.attempts[0];
+  if (winner?.attemptId !== expected.attemptId || winner.phase !== "GENERATED" ||
+      winner.generation?.finalReplySource !== "llm" || winner.generation.text !== expected.content) return false;
+
+  const { publication } = execution;
+  if (publication?.version !== 1 || publication.outcome !== "ordinary" || publication.risk?.route !== "ordinary" ||
+      publication.failure !== undefined || publication.winnerAttemptId !== winner.attemptId ||
+      !Array.isArray(publication.reviews) || publication.reviews.length !== 0 || !Array.isArray(publication.stages)) return false;
+
+  // A second generation attempt is entered only when the server spends its transient retry budget.
+  const generationStages = publication.stages.filter((stage) => stage?.stage === "generation");
+  return generationStages.length === 2 &&
+    (generationStages[0].status === "timeout" || generationStages[0].status === "provider_failure") &&
+    generationStages[1].status === "ok";
+};
+
 export type UserSafeExecutionStatus = {
   type: "system_status";
   code: ChatExecutionFailureCode;

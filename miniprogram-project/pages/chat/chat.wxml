@@ -29,6 +29,7 @@
         <view id="msg-{{item.id}}" class="message-row {{item.role === 'user' ? 'message-user' : item.role === 'system' ? 'message-system' : 'message-ai'}} {{item.isSelectedTarget ? 'message-selected' : ''}}">
           <view wx:if="{{item.timeLabel}}" class="message-time">{{item.timeLabel}}</view>
           <view class="message-bubble">
+            <view wx:if="{{item.showRecoveryApology && item.text}}">对不起，刚才回晚了。</view>
             <text wx:for="{{item.parts}}" wx:for-item="part" wx:for-index="partIndex" wx:key="partIndex" class="{{part.highlight ? 'message-highlight' : ''}}">{{part.text}}</text>
           </view>
         </view>

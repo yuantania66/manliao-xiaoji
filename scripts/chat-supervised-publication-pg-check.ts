@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { NextRequest } from "next/server";
 
+import { AppError } from "../lib/errors";
 import type { ChatExecutionTrace } from "../services/ai/chatExecutionLifecycle";
+import { beginChatSupervisedPublication } from "../services/ai/chatSupervisedPublication";
 
 const databaseUrl = process.env.CHAT_SUPERVISED_PUBLICATION_TEST_DATABASE_URL;
 assert.ok(databaseUrl, "CHAT_SUPERVISED_PUBLICATION_TEST_DATABASE_URL is required");
@@ -23,7 +26,7 @@ async function main() {
     const session = await prisma.chatSession.create({ data: { userId } });
     const content = "Synthetic reply for supervised commit.";
 
-    async function prepareTurn() {
+    async function prepareTurn(recoverFromProviderFailure = false) {
       const turn = await prisma.chatMessage.create({
         data: { userId, sessionId: session.id, role: "USER", content: "Synthetic user turn." },
       });
@@ -47,6 +50,24 @@ async function main() {
           reviews: [], stages: [], elapsedMs: 0,
         },
       };
+      if (recoverFromProviderFailure) {
+        let calls = 0;
+        const retry = await beginChatSupervisedPublication({
+          currentTurnId: turn.id, currentUserMessage: turn.content, recentMessages: [],
+        }, {
+          supervisor: {
+            classify: async () => ({ route: "ordinary", currentness: "current", subject: "none", evidence: [] }),
+            review: async () => { throw new Error("An ordinary reply must skip body review"); },
+          },
+          limits: { totalMs: 2000, classificationMs: 1000, requestMs: 1000, transientRetries: 1 },
+        }).finish(async () => {
+          if (++calls === 1) throw new AppError("AI_GENERATION_FAILED", "Fixture service failure", 502, { retryable: true });
+          return execution.attempts[0].generation!;
+        });
+        assert.equal(retry.generation?.text, content);
+        assert.equal(calls, 2);
+        execution.publication = { ...retry.publication, winnerAttemptId: attemptId };
+      }
       return {
         turnId: turn.id,
         commit: () => commitValidatedAssistantMessage({
@@ -67,6 +88,23 @@ async function main() {
       data: { status: "BLOCKED", content: "", contentDeletedAt: new Date() },
     });
     await assert.rejects(() => ready.commit(), /does not match|no longer visible/u);
+
+    const recoveredTurn = await prepareTurn(true);
+    const recovered = await recoveredTurn.commit();
+    const { createSession } = await import("../lib/auth");
+    const { GET } = await import("../app/api/chat/sessions/[sessionId]/messages/route");
+    const { token } = await createSession(userId);
+    const history = await GET(new NextRequest(
+      `http://localhost/api/chat/sessions/${session.id}/messages?historyOnly=1`,
+      { headers: { authorization: `Bearer ${token}` } },
+    ), { params: Promise.resolve({ sessionId: session.id }) });
+    assert.equal(history.status, 200);
+    const { data: { items } } = await history.json();
+    const shown = items.find((message: { id: string }) => message.id === recovered.id);
+    assert.equal(shown?.recoveryApology, true);
+    assert.equal(shown?.createdAt, recovered.createdAt.toISOString());
+    assert.equal(shown?.content, content);
+    assert.equal(await prisma.chatMessage.count({ where: { replyToMessageId: recoveredTurn.turnId } }), 1);
 
     const pending = await prepareTurn();
     const changed = Promise.withResolvers<void>();
