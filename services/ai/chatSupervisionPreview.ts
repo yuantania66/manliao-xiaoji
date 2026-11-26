@@ -9,11 +9,17 @@ const limits = {
   transientRetries: 1,
 } satisfies ChatSupervisionLimits;
 
-export const chatPreviewWaitMs = () => process.env.CHAT_SUPERVISION_PREVIEW === "true" &&
-  process.env.NODE_ENV !== "production" && process.env.APP_ENV !== "production" ? 22_000 : undefined;
+export const chatSupervisionWaitMs = () => {
+  const appProduction = process.env.APP_ENV === "production";
+  const nodeProduction = process.env.NODE_ENV === "production";
+  const enabled = appProduction || nodeProduction
+    ? appProduction && nodeProduction && process.env.CHAT_SUPERVISION_ENABLED === "true"
+    : process.env.CHAT_SUPERVISION_PREVIEW === "true";
+  return enabled ? 22_000 : undefined;
+};
 
-export const startChatSupervisionPreview = () => {
-  if (!chatPreviewWaitMs()) return undefined;
+export const startChatSupervision = () => {
+  if (!chatSupervisionWaitMs()) return undefined;
   const turnDeadlineAt = performance.now() + limits.totalMs;
   const signal = AbortSignal.timeout(limits.totalMs);
   return {

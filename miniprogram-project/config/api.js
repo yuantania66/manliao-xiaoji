@@ -1,5 +1,5 @@
 // Dedicated isolated experience-build flag. Never selected by device storage.
-const STAGING_TRIAL_BUILD = true;
+const STAGING_TRIAL_BUILD = false;
 
 const API_ENV_KEY = "xinqing_api_env";
 const API_BASE_URL_KEY = "xinqing_api_base_url";
@@ -43,12 +43,15 @@ const getRuntimeEnvVersion = () => {
 
 const getApiBaseUrl = () => {
   const env = getRuntimeEnvVersion();
-  if (env !== "develop" && !(STAGING_TRIAL_BUILD && env === "trial")) return "";
-  return "https://staging.manliaoxiaoji.com";
+  if (STAGING_TRIAL_BUILD) {
+    return env === "develop" || env === "trial" ? "https://staging.manliaoxiaoji.com" : "";
+  }
+  if (env !== "develop") return API_BASE_URLS.prod;
+  return getStorageValue(API_BASE_URL_KEY) || API_BASE_URLS[getApiEnv()] || "";
 };
 
 module.exports = {
-  isPinnedStagingPreview: true,
+  isPinnedStagingPreview: STAGING_TRIAL_BUILD,
   isPinnedStagingTrial: STAGING_TRIAL_BUILD,
   API_ENV_KEY,
   API_BASE_URL_KEY,

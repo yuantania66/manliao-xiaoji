@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 
 const require = createRequire(import.meta.url);
 const storage = new Map();
@@ -18,6 +19,18 @@ global.wx = {
   })
 };
 global.getApp = () => ({ globalData: {} });
+
+const apiConfigPath = require.resolve("../miniprogram-project/config/api.js");
+const apiConfig = require(apiConfigPath);
+const productionApiConfig = { ...apiConfig };
+const stagingModule = { exports: {} };
+runInNewContext(readFileSync(apiConfigPath, "utf8").replace("const STAGING_TRIAL_BUILD = false;", "const STAGING_TRIAL_BUILD = true;"), {
+  module: stagingModule,
+  get wx() { return global.wx; }
+});
+const stagingConfig = stagingModule.exports;
+assert.equal(stagingConfig.isPinnedStagingPreview, true);
+apiConfig.getApiBaseUrl = () => (apiConfig.isPinnedStagingPreview ? stagingConfig : productionApiConfig).getApiBaseUrl();
 
 const local = require("../miniprogram-project/utils/local-data.js");
 const auth = require("../miniprogram-project/utils/auth.js");
@@ -130,6 +143,8 @@ assert.deepEqual(local.readNoteDraft("guest"), withOwner(restartDraft, "guest"))
 const requestModule = require("../miniprogram-project/utils/request.js");
 const originalNoteRequest = requestModule.request;
 const originalWx = global.wx;
+apiConfig.isPinnedStagingPreview = stagingConfig.isPinnedStagingPreview;
+apiConfig.isPinnedStagingTrial = stagingConfig.isPinnedStagingTrial;
 const searchRequests = [];
 const searchNavigations = [];
 const searchToasts = [];
@@ -374,6 +389,9 @@ assert.equal(searchRequests.length, 0, "Guest history stays on the device");
 
 assert(local.writeNotes(previousGuestNotes));
 global.wx = originalWx;
+apiConfig.isPinnedStagingPreview = productionApiConfig.isPinnedStagingPreview;
+apiConfig.isPinnedStagingTrial = productionApiConfig.isPinnedStagingTrial;
+assert.equal(apiConfig.getApiBaseUrl(), "https://manliaoxiaoji.com");
 
 const uploads = require("../miniprogram-project/api/uploads.js");
 const cleanupUrls = ["https://manliaoxiaoji.com/api/uploads/notes/orphan-1"];
@@ -549,7 +567,7 @@ const startPhoto = async (page, text, suffix) => {
   page.saveNote();
   await settleSearch();
   assert.equal(photoTransfers.length, before + 1);
-  const url = `https://staging.manliaoxiaoji.com/api/uploads/notes/fixture-${suffix}?token=fixture`;
+  const url = `https://manliaoxiaoji.com/api/uploads/notes/fixture-${suffix}?token=fixture`;
   photoTransfers.at(-1).success({ statusCode: 200, data: JSON.stringify({ ok: true, data: { items: [{ url }] } }) });
   await settleSearch();
   return photoPosts.at(-1);

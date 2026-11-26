@@ -3,7 +3,8 @@ import type { AiModelMessage } from "./types";
 
 // Only internal evidence/binding consumers opt in. Ordinary replies never restore PII.
 export type EgressResponseKind =
-  | "safety" | "interpretation" | "purpose" | "planned_function"
+  | "safety" | "interpretation" | "interpretation_recall" | "purpose" | "planned_function"
+  | "supervision_classify" | "supervision_review"
   | "episode_summary" | "proactive_verdict"
   | "relational_remaining" | "relational_solicitation" | "emotional_remaining" | "emotional_use";
 
@@ -22,6 +23,8 @@ const restoredPaths: Record<EgressResponseKind, readonly string[]> = {
   safety: ["evidence.*.text", "dangerEvents.*.userEvidence.*.text",
     "dangerEvents.*.assistantReference.text", "supportComparison.userEvidence.*.text",
     "supportComparison.assistantReference.text"],
+  supervision_classify: ["evidence.*.sourceId", "evidence.*.quote", "urgencyEvidence.sourceId", "urgencyEvidence.quote"],
+  supervision_review: ["issues.*.candidateQuote", "issues.*.sourceId", "issues.*.sourceQuote"],
   interpretation: [
     "acknowledgmentTreatmentEvidence.acknowledgment.text",
     "acknowledgmentTreatmentEvidence.acknowledgment.sourceTurnId",
@@ -35,6 +38,7 @@ const restoredPaths: Record<EgressResponseKind, readonly string[]> = {
     "legacyMemorySelection.currentTurnEvidence.*.text",
     "legacyMemorySelection.memoryEvidence.*.text",
   ],
+  interpretation_recall: ["recalledReference.currentQuote", "recalledReference.sourceQuote"],
   purpose: ["conversationId", "turnId", "question.text", "evidence.*.text"],
   planned_function: plannedPaths,
   relational_remaining: plannedPaths.map(path => `verdict.${path}`),
@@ -84,12 +88,22 @@ function collect(value: unknown, into: string[], depth = 0) {
   }
 }
 
-function mapJson(value: unknown, map: (text: string, path: (string | number)[]) => string, path: (string | number)[] = []): unknown {
+function mapJson(
+  value: unknown,
+  map: (text: string, path: (string | number)[]) => string,
+  redactLabelsAndNumbers?: (text: string) => string,
+  path: (string | number)[] = [],
+): unknown {
   if (typeof value === "string") return map(value, path);
-  if (Array.isArray(value)) return value.map((item, index) => mapJson(item, map, [...path, index]));
+  if (typeof value === "number" && redactLabelsAndNumbers) {
+    const text = String(value);
+    const masked = redactLabelsAndNumbers(text);
+    return text === masked ? value : masked;
+  }
+  if (Array.isArray(value)) return value.map((item, index) => mapJson(item, map, redactLabelsAndNumbers, [...path, index]));
   if (value && typeof value === "object") {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [
-      key, mapJson(item, map, [...path, key]),
+      redactLabelsAndNumbers?.(key) ?? key, mapJson(item, map, redactLabelsAndNumbers, [...path, key]),
     ]));
   }
   return value;
@@ -111,6 +125,7 @@ export function createEgressProjection<T>(messages: readonly AiModelMessage[], k
   };
   visitConstants(responseFormat, value => { collect(value, inputs); return value; });
   const redactor = createPiiRedactor(inputs);
+  const neutralize = (text: string) => redactor.neutralize(redactor.redact(text));
 
   const projectJson = (value: unknown): unknown => {
     if (typeof value === "string") return redactor.redact(value);
@@ -150,11 +165,12 @@ export function createEgressProjection<T>(messages: readonly AiModelMessage[], k
   };
   checkConstantTypes(responseFormat, projectedFormat);
   return {
+    hasRedactions: redactor.hasRedactions,
     responseFormat: projectedFormat,
     messages: redactor.hasRedactions
       ? messages.map((message) => ({ ...message, content: projectText(message.content) }))
       : messages.map((message) => ({ ...message })),
-    responseText(text: string) {
+    responseText(text: string, restoreBindings = true) {
       if (!redactor.hasRedactions) return text;
       // Keep wrappers/invalid JSON intact: the existing stage parser remains authority.
       const first = text.indexOf("{");
@@ -162,12 +178,13 @@ export function createEgressProjection<T>(messages: readonly AiModelMessage[], k
       const exact = tryJson(text);
       const fragment = !exact && first >= 0 && last > first ? tryJson(text.slice(first, last + 1)) : null;
       const parsed = exact ?? fragment;
-      if (!parsed) return redactor.neutralize(text);
-      const mapped = mapJson(parsed.value, (value, path) => mayRestore(path)
-        ? redactor.restore(value) : redactor.neutralize(value));
+      if (!parsed) return neutralize(text);
+      // Internal schemas keep their numeric offsets and structural keys.
+      const mapped = mapJson(parsed.value, (value, path) => restoreBindings && mayRestore(path)
+        ? redactor.restore(value) : neutralize(value), kind && restoreBindings ? undefined : neutralize);
       const encoded = JSON.stringify(mapped);
       return exact ? encoded
-        : redactor.neutralize(text.slice(0, first)) + encoded + redactor.neutralize(text.slice(last + 1));
+        : neutralize(text.slice(0, first)) + encoded + neutralize(text.slice(last + 1));
     },
   };
 }

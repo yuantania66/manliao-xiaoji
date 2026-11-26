@@ -1,6 +1,6 @@
 import { AppError } from "@/lib/errors";
 
-import { createEgressProjection } from "./egressProjection";
+import { createEgressProjection, type EgressResponseKind } from "./egressProjection";
 import {
   settleStagingModelCall,
   stagingModelBudgetEnabled,
@@ -265,14 +265,16 @@ export const callModel = async ({
   model,
   temperature = 0.7,
   responseFormat,
+  egressResponseKind,
   signal: externalSignal,
 }: {
   messages: AiModelMessage[];
   model: string;
   temperature?: number;
   responseFormat?: "json_object";
+  egressResponseKind?: EgressResponseKind;
   signal?: AbortSignal;
-}): Promise<AiProviderResponse> => {
+}): Promise<AiProviderResponse & { egressDiagnosticText?: string }> => {
   if (externalSignal?.aborted) throw new ModelCallCancelledError();
   const provider = getAiProvider();
   const budgetEnabled = stagingModelBudgetEnabled();
@@ -306,15 +308,13 @@ export const callModel = async ({
 
   const qwenBaseUrl = process.env.QWEN_BASE_URL?.trim() ||
     process.env.DASHSCOPE_BASE_URL?.trim() || "https://dashscope.aliyuncs.com/compatible-mode/v1";
-  let projection: ReturnType<typeof createEgressProjection> | undefined;
-  if (budgetEnabled) {
-    try {
-      projection = createEgressProjection(messages);
-    } catch {
-      throw new AppError("AI_GENERATION_FAILED", "AI 请求隐私处理失败，已停止发送。", 502);
-    }
+  let projection: ReturnType<typeof createEgressProjection>;
+  try {
+    projection = createEgressProjection(messages, egressResponseKind);
+  } catch {
+    throw new AppError("AI_GENERATION_FAILED", "AI 请求隐私处理失败，已停止发送。", 502);
   }
-  const outboundMessages = projection?.messages ?? messages;
+  const outboundMessages = projection.messages;
 
   const execute = async (budgetReservationId?: string): Promise<AiProviderResponse> => {
     if (externalSignal?.aborted) {
@@ -395,8 +395,11 @@ export const callModel = async ({
         await settleStagingModelCall(budgetReservationId, result.tokenInput, result.tokenOutput, raw.usage?.total_tokens);
       }
       if (externallyCancelled) throw new ModelCallCancelledError();
-      const text = projection ? projection.responseText(result.text) : result.text;
+      const text = projection.responseText(result.text);
       if (!text) throw new AppError("AI_GENERATION_FAILED", "AI 回复为空", 502);
+      const egressDiagnosticText = egressResponseKind && projection.hasRedactions
+        ? projection.responseText(result.text, false)
+        : undefined;
 
       return {
         text,
@@ -405,7 +408,8 @@ export const callModel = async ({
         tokenInput: result.tokenInput,
         tokenOutput: result.tokenOutput,
         providerReasoning: result.providerReasoning,
-        raw: result.data,
+        ...(projection.hasRedactions ? {} : { raw: result.data }),
+        ...(egressDiagnosticText !== undefined ? { egressDiagnosticText } : {}),
       };
     } catch (error) {
       if (error instanceof AppError) throw error;

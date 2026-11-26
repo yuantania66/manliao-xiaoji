@@ -449,9 +449,12 @@ assert(!plannerSource.includes("persistentHandoffLifecycleState"));
 for (const source of [authReplySource, authGreetingSource, guestReplySource, guestGreetingSource]) {
   assert(source.includes("interactionMoveEnvelope"));
 }
-const authPublicationGate = authReplySource.indexOf("if (!isExecutionPublishable(execution, content))");
+const authAssistantCommit = authReplySource.indexOf("export const commitValidatedAssistantMessage");
+assert(authAssistantCommit >= 0, "Missing authenticated assistant commit boundary");
+const authPublicationGate = authReplySource.indexOf("if (!isExecutionPublishable(execution, content))", authAssistantCommit);
+const authAssistantInsert = authReplySource.indexOf("tx.chatMessage.createMany(", authAssistantCommit);
 const guestPublicationGate = guestReplySource.indexOf("if (!isExecutionPublishable(reply.execution, reply.generation.text)");
-assert(authPublicationGate >= 0 && authPublicationGate < authReplySource.indexOf("tx.chatMessage.createMany("));
+assert(authPublicationGate >= 0 && authPublicationGate < authAssistantInsert, "Only a publishable reply may reach assistant insertion");
 assert(guestPublicationGate >= 0 && guestPublicationGate < guestReplySource.indexOf("const interactionMoveEnvelope ="));
 assert(authReplySource.includes('reply.finalSource === "safety" ? "safety_override" : "response_plan"'));
 assert(authReplySource.includes("activeHandoff("));

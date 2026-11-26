@@ -211,6 +211,7 @@ export const enrichTurnInterpretation = async (
       messages,
       temperature: 0.1,
       signal,
+      egressResponseKind: usesRecall ? "interpretation_recall" : "interpretation",
     });
     if (usesRecall && recall) {
       const parsed = extractJsonObject(response.text, true);
@@ -231,10 +232,11 @@ export const enrichTurnInterpretation = async (
         },
       };
     }
+    const diagnosticText = response.egressDiagnosticText ?? response.text;
     return {
       interpretation: mergeModelInterpretation(deterministic, extractJsonObject(response.text), context),
       modelUsed: true,
-      rawModelOutput: response.text,
+      rawModelOutput: diagnosticText,
       modelTrace: {
         attempted: true,
         used: true,
@@ -243,8 +245,8 @@ export const enrichTurnInterpretation = async (
         latencyMs: response.latencyMs,
         tokenInput: response.tokenInput,
         tokenOutput: response.tokenOutput,
-        promptMessages: messages,
-        rawOutput: response.text,
+        ...(response.egressDiagnosticText === undefined ? { promptMessages: messages } : {}),
+        rawOutput: diagnosticText,
       },
     };
   } catch (error) {

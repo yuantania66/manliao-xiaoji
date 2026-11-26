@@ -284,6 +284,7 @@ const defaultSafetySemanticProvider: SafetySemanticProvider = async ({ messages 
     model,
     temperature: 0,
     responseFormat: "json_object",
+    egressResponseKind: "safety",
   });
   return { text: response.text, model: response.model, latencyMs: response.latencyMs };
 };

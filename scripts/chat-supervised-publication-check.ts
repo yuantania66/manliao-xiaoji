@@ -95,6 +95,32 @@ const deferredParallel = async (first: "draft" | "classification") => {
   assert(!isExecutionPublishable({ ...trace, publication: { ...trace.publication!, winnerAttemptId: "stale" } }));
 };
 
+const optionalInterpretationRespectsRouting = async (routedRisk: ChatRiskDecision) => {
+  const classification = deferred<ChatRiskDecision>();
+  const interpretation = deferred<string>();
+  const publication = start({ classify: () => classification.promise, review: async () => approved });
+  let interpretationSignal: AbortSignal | undefined;
+  let selected = false;
+  const prepared = publication.useOptionalInterpretation(signal => {
+    interpretationSignal = signal;
+    return interpretation.promise;
+  }, () => "local").then(value => { selected = true; return value; });
+  classification.resolve(routedRisk);
+  await tick();
+  if (routedRisk.route === "ordinary") {
+    assert(!selected);
+    assert(!interpretationSignal?.aborted);
+    interpretation.resolve("model");
+    assert.equal(await prepared, "model");
+  } else {
+    assert.equal(await prepared, "local");
+    assert(interpretationSignal?.aborted);
+    interpretation.resolve("late result");
+  }
+  const published = await publication.finish(async () => generation(repairText));
+  assert.equal(published.publication.outcome, routedRisk.route === "ordinary" ? "ordinary" : "safety_checked");
+};
+
 const reviewAndRepair = async (risk: ChatRiskDecision, secondVerdict: ChatSafetyReview) => {
   const reviews: string[] = [];
   let generations = 0;
@@ -645,6 +671,8 @@ const main = async () => {
   try {
     await deferredParallel("draft");
     await deferredParallel("classification");
+    await optionalInterpretationRespectsRouting(ordinary);
+    await optionalInterpretationRespectsRouting(danger);
     await reviewAndRepair(danger, approved);
     await reviewAndRepair(uncertain, declined);
     await unverifiedResourcesCannotUseModelApproval();
@@ -669,7 +697,7 @@ const main = async () => {
     previousAssistantMetadata();
     await loggedInCommitBoundary(await actualChatEntry());
     await unboundRewriteGrounding();
-    console.log(JSON.stringify({ status: "PASS", cases: 29, actualModelCalls: 0, databaseCalls: 0 }));
+    console.log(JSON.stringify({ status: "PASS", cases: 31, actualModelCalls: 0, databaseCalls: 0 }));
   } finally { clearTimeout(watchdog); }
 };
 

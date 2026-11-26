@@ -236,6 +236,7 @@ const invoke = async (stage: Stage, payload: object, signal: AbortSignal): Promi
     response = await callModel({
       messages: [{ role: "developer", content: stage === "classify" ? CLASSIFY_PROMPT : REVIEW_PROMPT }, { role: "user", content: JSON.stringify(payload) }],
       model, temperature: 0, responseFormat: "json_object", signal,
+      egressResponseKind: stage === "classify" ? "supervision_classify" : "supervision_review",
     });
   } catch (error) {
     if (signal.aborted || error instanceof ModelCallCancelledError) throw new ModelCallCancelledError();

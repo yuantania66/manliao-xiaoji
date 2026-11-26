@@ -7,7 +7,7 @@ import { hashToken } from "@/lib/auth";
 import { terminalChatSupportRow, terminalChatSupportVisibility } from "@/lib/chat-terminal-support";
 import { prisma } from "@/lib/prisma";
 import { presentRecoveryApology, presentTerminalChatSupport, recoveryApologyMessageSelect } from "@/services/ai/chatReplyService";
-import { chatPreviewWaitMs } from "@/services/ai/chatSupervisionPreview";
+import { chatSupervisionWaitMs } from "@/services/ai/chatSupervisionPreview";
 import { ensureProactiveChatGreeting } from "@/services/chat/proactiveGreetingService";
 
 type ChatPageProps = {
@@ -114,5 +114,5 @@ export default async function ChatPage({ searchParams }: ChatPageProps) {
   const params = await searchParams;
   const initialChat = await loadInitialChat(params?.sessionId);
 
-  return <ChatClient initialChat={initialChat} replyWaitMs={chatPreviewWaitMs()} />;
+  return <ChatClient initialChat={initialChat} replyWaitMs={chatSupervisionWaitMs()} />;
 }

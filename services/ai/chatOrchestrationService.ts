@@ -393,7 +393,17 @@ const executeChatReply = async ({
     }).userBoundaries.length
     ? await loadReplyRecall().catch(() => null)
     : null;
-  const interpreted = await enrichTurnInterpretation(controlContext, deterministicInterpretation, inspectExternalPrompt, supervised?.signal, history);
+  const enrichInterpretation = (signal?: AbortSignal) => enrichTurnInterpretation(
+    controlContext, deterministicInterpretation, inspectExternalPrompt, signal, history,
+  );
+  const interpreted = supervised
+    ? await supervised.useOptionalInterpretation(enrichInterpretation, () => ({
+        interpretation: deterministicInterpretation,
+        modelUsed: false,
+        rawModelOutput: null,
+        modelTrace: { attempted: true, used: false, reason: "Used local interpretation after independent risk routing completed." },
+      }))
+    : await enrichInterpretation();
   supervised?.signal.throwIfAborted();
   const purposeOwnership = await runPurposeSubjectOwnershipAuthority({
     context: controlContext,

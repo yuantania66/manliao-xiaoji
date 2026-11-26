@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 const ROOTS = ["app", "services", "conversation-os"];
+const NOTE_WARM_COPY_OWNER = "services/notes/noteWarmCopyService.ts";
 const ALLOWED_LLM_CALL_FILES = new Set([
   "services/ai/aiService.ts",
   "services/ai/turnInterpretationAdapter.ts",
@@ -16,6 +17,7 @@ const ALLOWED_LLM_CALL_FILES = new Set([
   "services/memory/episodeSummaryService.ts",
   "services/understanding/extractService.ts",
   "services/experience/experienceExtractorService.ts",
+  NOTE_WARM_COPY_OWNER,
 ]);
 
 const walk = (dir: string): string[] =>
@@ -35,6 +37,24 @@ for (const file of llmCallFiles) {
     `Unexpected direct LLM call in ${file}. Every model call requires an explicit architecture owner and bounded role.`
   );
 }
+
+const noteWarmCopy = readFileSync(NOTE_WARM_COPY_OWNER, "utf8");
+assert.equal((noteWarmCopy.match(/\bcallModel\s*\(/gu) ?? []).length, 1,
+  "Note Wallpaper has one bounded model call site for decorative copy.");
+assert(
+  noteWarmCopy.includes("createGeneratedWallpaperCopy(quote, caption)") &&
+    noteWarmCopy.includes("warmCopyLeaksNoteBody(content, copy)") &&
+    noteWarmCopy.includes("selectWallpaperCopy(content, mediaCount)") &&
+    !/\b(?:createResponsePlan|generateChatReply|prisma)\b/u.test(noteWarmCopy),
+  "Note Wallpaper must validate decorative copy and keep a curated fallback outside Planning, Chat and persistence."
+);
+const noteWarmCopyConsumers = files.filter(file => file !== NOTE_WARM_COPY_OWNER &&
+  /\b(?:noteWarmCopyService|generateNoteWarmCopy)\b/u.test(readFileSync(file, "utf8")));
+assert.deepEqual(
+  noteWarmCopyConsumers,
+  ["services/notes/noteWallpaperService.ts"],
+  "Only the Note Wallpaper service may use the warm-copy provider."
+);
 
 const chatSupervision = readFileSync("services/ai/chatSupervision.ts", "utf8");
 assert.equal((chatSupervision.match(/\bcallModel\s*\(/g) ?? []).length, 1,

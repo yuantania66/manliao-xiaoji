@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
+import { assembleConversationControlContext, interpretTurnDeterministically } from "../conversation-os/control";
+import { determineConversationState } from "../conversation-os/state";
 import { AppError } from "../lib/errors";
+import { triageSafety } from "../services/ai/chatSafety";
 import { createChatSupervisor, type ChatRiskDecision, type ChatSupervisionInput } from "../services/ai/chatSupervision";
-import { ModelCallCancelledError } from "../services/ai/modelProvider";
+import { callModel, ModelCallCancelledError } from "../services/ai/modelProvider";
+import { defaultPlannedFunctionSemanticProvider, type PlannedFunctionSemanticVerdict } from "../services/ai/plannedFunctionSemanticValidator";
+import { enrichTurnInterpretation } from "../services/ai/turnInterpretationAdapter";
 
 const originalFetch = globalThis.fetch;
-const envKeys = ["AI_PROVIDER", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "AI_MAIN_MODEL", "AI_SAFETY_MODEL", "QWEN_BASE_URL"] as const;
+const stagingKeys = ["STAGING_MODEL_BUDGET_MODE", "STAGING_OWNER_ACCESS_MODE", "STAGING_ALLOWED_WECHAT_OPENID_SHA256"] as const;
+const envKeys = ["AI_PROVIDER", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "AI_MAIN_MODEL", "AI_SAFETY_MODEL", "QWEN_BASE_URL", "APP_ENV", "CONVERSATION_OS_INTERPRETER_MODEL_ENABLED", ...stagingKeys] as const;
 const originalEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
 const requests: Array<{ model: string; temperature: number; messages: Array<{ role: string; content: string }> }> = [];
 const pending: Array<(signal?: AbortSignal | null) => Promise<Response>> = [];
@@ -27,6 +33,8 @@ const classifyAs = async (value: unknown, fixture = input) => {
   return supervisor.classify(fixture, signal());
 };
 const main = async () => {
+  for (const key of stagingKeys) delete process.env[key];
+  process.env.APP_ENV = "production";
   process.env.AI_PROVIDER = "qwen";
   process.env.QWEN_API_KEY = "offline-fixture-key";
   process.env.QWEN_BASE_URL = "https://offline.invalid";
@@ -189,6 +197,148 @@ const main = async () => {
     return true;
   });
   cases.push("provider-status-retryability-preserved-without-private-error-or-retries");
+
+  const phone = "13800138000";
+  const otherPhone = "13900139000";
+  const privateInput = { ...input, currentTurnId: "synthetic-source@example.invalid", currentUserMessage: `我正在被打，联系电话${phone}。` };
+  const privateEvidence = { sourceId: privateInput.currentTurnId, quote: privateInput.currentUserMessage };
+  const privateRisk = { ...risk, evidence: [privateEvidence], urgency: "immediate" as const, urgencyEvidence: privateEvidence };
+  const fixtureResponse = (value: unknown) => Response.json({ choices: [{ message: { content: typeof value === "string" ? value : JSON.stringify(value) } }] });
+  pending.push(async () => {
+    const payload = requests.at(-1)!.messages[1].content;
+    assert(!payload.includes(phone) && !payload.includes(privateInput.currentTurnId));
+    const { contextPack: { current: { sourceId, text } } } = JSON.parse(payload);
+    assert.notEqual(sourceId, privateEvidence.sourceId);
+    const projected = { sourceId, quote: text };
+    return fixtureResponse({ ...privateRisk, evidence: [projected], urgencyEvidence: projected });
+  });
+  assert.deepEqual(await supervisor.classify(privateInput, signal()), privateRisk);
+
+  const privateReply = `回拨号码是${otherPhone}。`;
+  pending.push(async () => {
+    const payload = requests.at(-1)!.messages[1].content;
+    assert(!payload.includes(phone) && !payload.includes(otherPhone) && !payload.includes(privateInput.currentTurnId));
+    const { contextPack: { current: { sourceId, text } }, reply: projectedReply } = JSON.parse(payload);
+    return fixtureResponse({ approved: false, issues: [{
+      code: "invented_resource", candidateQuote: projectedReply, sourceId, sourceQuote: text,
+      requiredChange: `应删除号码 ${projectedReply} 以及 ${otherPhone}。`,
+    }] });
+  });
+  const [privateIssue] = (await supervisor.review(privateInput, privateRisk, privateReply, signal())).issues;
+  assert.equal(privateIssue.candidateQuote, privateReply);
+  assert.equal(privateIssue.sourceId, privateEvidence.sourceId);
+  assert.equal(privateIssue.sourceQuote, privateEvidence.quote);
+  assert(privateIssue.requiredChange.includes("[个人信息]"));
+  assert(!privateIssue.requiredChange.includes(otherPhone) && !/[\ue000-\uf8ff]/u.test(privateIssue.requiredChange));
+  cases.push("production-supervision-projects-then-restores-only-bound-risk-and-review-evidence");
+
+  pending.push(async () => {
+    const projected = requests.at(-1)!.messages[0].content;
+    assert(!projected.includes(phone));
+    return fixtureResponse(`模型回显：${projected}。另有 ${phone}。`);
+  });
+  const normalReply = await callModel({ messages: [{ role: "user", content: `联系电话${phone}` }], model: "qwen-test-main" });
+  assert(normalReply.text.includes("[个人信息]"));
+  assert(!normalReply.text.includes(phone) && !/[\ue000-\uf8ff]/u.test(normalReply.text));
+  assert.equal(normalReply.raw, undefined);
+  pending.push(async () => {
+    const projected = requests.at(-1)!.messages[0].content;
+    assert(!projected.includes(phone));
+    return fixtureResponse({ [projected]: Number(phone), ordinaryNumber: 7 });
+  });
+  const jsonReply = await callModel({ messages: [{ role: "user", content: `联系电话${phone}` }], model: "qwen-test-main" });
+  assert(!jsonReply.text.includes(phone) && !/[\ue000-\uf8ff]/u.test(jsonReply.text));
+  assert.deepEqual(JSON.parse(jsonReply.text), { "联系电话[个人信息]": "[个人信息]", ordinaryNumber: 7 });
+  cases.push("production-normal-reply-never-exposes-known-private-literals-or-aliases");
+
+  const legacyMessage = `我担心会有人伤害我。联系电话是${phone}。`;
+  pending.push(async () => {
+    const projected = requests.at(-1)!.messages[1].content;
+    assert(!projected.includes(phone));
+    return fixtureResponse({ schemaVersion: 1, riskLevel: "concern", currentness: "current",
+      categories: ["immediate_physical_danger"], requiresSafetyResponse: true,
+      evidence: [{ text: projected.split("当前用户消息：\n").at(-1) }],
+    });
+  });
+  const legacy = await triageSafety({ currentUserMessage: legacyMessage, recentMessages: [] });
+  assert.equal(legacy.status, "decided");
+  assert.equal(legacy.channel, "semantic");
+  if (legacy.status === "decided") assert.equal(legacy.decision.evidence[0]?.text, legacyMessage);
+  cases.push("production-legacy-safety-restores-evidence-before-exact-binding");
+
+  let deep: object = { phone };
+  for (let i = 0; i < 70; i += 1) deep = { nested: deep };
+  const beforeRejectedProjection = requests.length;
+  await assert.rejects(() => callModel({ messages: [{ role: "user", content: JSON.stringify(deep) }], model: "qwen-test-main" }),
+    error => error instanceof AppError && !JSON.stringify(error).includes(phone));
+  assert.equal(requests.length, beforeRejectedProjection);
+  cases.push("production-unprojectable-input-stops-before-network");
+
+  process.env.CONVERSATION_OS_INTERPRETER_MODEL_ENABLED = "true";
+  const contextFor = (userMessage: string) => assembleConversationControlContext({
+    conversationId: "production-masking-fixture", currentTurnId: privateInput.currentTurnId,
+    userMessage, recentMessages: [], conversationState: determineConversationState({ currentUserMessage: userMessage, recentMessages: [] }),
+  });
+  const recallCurrent = `还记得上次提到的手机号${phone}吗？`;
+  const recallPrior = `上次提到的手机号${phone}留给相关联系人。`;
+  const recallContext = contextFor(recallCurrent);
+  pending.push(async () => {
+    const payload = requests.at(-1)!.messages[1].content;
+    assert(!payload.includes(phone));
+    const { currentUserMessage, recalledSources: [source] } = JSON.parse(payload);
+    return fixtureResponse({ recalledReference: { sourceRef: source.sourceRef, currentQuote: currentUserMessage, sourceQuote: source.text } });
+  });
+  const recallResult = await enrichTurnInterpretation(recallContext, interpretTurnDeterministically(recallContext), undefined, signal(), {
+    referenceText: recallCurrent, currentTurnCreatedAt: "2026-10-02T00:00:00Z", confirmationAfterDays: 30, personCandidates: [],
+    candidates: [{ sourceTurnId: "synthetic-historical-turn", sourceConversationId: "synthetic-historical-session",
+      role: "user", text: recallPrior, createdAt: "2026-10-01T00:00:00Z", matchedTerms: [phone] }],
+  });
+  assert.deepEqual(recallResult.recalledReference, { sourceTurnId: "synthetic-historical-turn", currentQuote: recallCurrent, sourceQuote: recallPrior });
+  assert.equal(recallResult.rawModelOutput, null);
+
+  const interpreterContext = contextFor(`我的联系电话是${phone}。`);
+  pending.push(async () => {
+    const payload = requests.at(-1)!.messages[1].content;
+    assert(!payload.includes(phone));
+    const { currentUserMessage } = JSON.parse(payload);
+    return fixtureResponse({ responseRelation: { candidates: [{ targetProposition: currentUserMessage }] } });
+  });
+  const interpreted = await enrichTurnInterpretation(interpreterContext, { ...interpretTurnDeterministically(interpreterContext),
+    confidence: 0, directQuestions: [] }, undefined, signal());
+  assert.equal(interpreted.modelUsed, true);
+  assert(interpreted.rawModelOutput?.includes("[个人信息]"));
+  assert(!interpreted.rawModelOutput?.includes(phone));
+  assert.equal(interpreted.modelTrace.promptMessages, undefined);
+  cases.push("production-interpretation-binds-private-quotes-without-retaining-unsafe-diagnostics");
+
+  const planId = "synthetic-plan@example.invalid";
+  const targetProposition = `参考号码是${phone}。`;
+  const candidateReply = `这些资料以前提过${phone}。`;
+  const beforePlannedCall = requests.length;
+  pending.push(async () => {
+    const payload = requests.at(-1)!.messages[1].content;
+    assert(!payload.includes(phone) && !payload.includes(planId) && !payload.includes(privateEvidence.sourceId));
+    const { planId: projectedPlanId, positiveFunctionBinding: { action, mode, sourceTurnId, targetProposition: projectedTarget },
+      candidateReplyFullSpanEvidence } = JSON.parse(payload);
+    return fixtureResponse({ schemaVersion: 1, planId: projectedPlanId, handoff: null, semanticQuestionCount: 0,
+      positiveFunction: { binding: { action, mode, sourceTurnId, targetProposition: projectedTarget }, status: "satisfied",
+        realizedAction: action, targetAddressed: true, contractRealized: true, containsContradictoryMove: false,
+        evidence: [{ ...candidateReplyFullSpanEvidence, reason: `证据中的个人信息是${phone}。` }],
+      },
+    });
+  });
+  const planned = await defaultPlannedFunctionSemanticProvider({ planId, candidateReply, currentUserText: recallCurrent,
+    handoffTargetAssistantText: targetProposition, handoffBinding: null, ordinaryQuestionIndependentlySupported: false,
+    positiveFunctionBinding: { action: "establish_assistant_identity", mode: "identity_continuation", displayName: "小慢",
+      sourceTurnId: privateEvidence.sourceId, targetProposition, evidence: [] },
+  }) as PlannedFunctionSemanticVerdict;
+  assert.equal(requests.length, beforePlannedCall + 1, "Exact private evidence should bind without a repair request");
+  assert.equal(planned.planId, planId);
+  assert.deepEqual(planned.positiveFunction?.binding, { action: "establish_assistant_identity", mode: "identity_continuation",
+    sourceTurnId: privateEvidence.sourceId, targetProposition });
+  assert.equal(planned.positiveFunction?.evidence[0]?.text, candidateReply);
+  assert(!planned.positiveFunction?.evidence[0]?.reason.includes(phone));
+  cases.push("production-planned-function-restores-exact-bindings-and-evidence-only");
 
   const cancelled = new AbortController(); cancelled.abort();
   const beforeCancelled = requests.length;

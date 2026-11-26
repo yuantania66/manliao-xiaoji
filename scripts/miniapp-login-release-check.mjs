@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 
 const require = createRequire(import.meta.url);
 const storage = new Map();
@@ -393,32 +394,59 @@ assert.equal(auth.isGuest(), false, "failed auth removal must remove the staged 
 assert.equal(app.globalData.token, validAuth.token);
 wx.removeStorageSync = originalRemoveStorageSync;
 
-delete require.cache[require.resolve("../miniprogram-project/config/api.js")];
-const apiConfig = require("../miniprogram-project/config/api.js");
-runtimeEnvVersion = "develop";
-assert.equal(
-  apiConfig.getApiBaseUrl(),
-  "https://staging.manliaoxiaoji.com",
-  "the isolated preview must use the pinned staging HTTPS API",
-);
-assert.throws(() => auth.enterGuest(), /暂不开放游客模式/u);
+const apiPathname = require.resolve("../miniprogram-project/config/api.js");
+const apiConfig = require(apiPathname);
+const { isOwnerPreview } = require("../miniprogram-project/utils/owner-preview.js");
+const productionConfig = { ...apiConfig };
+const productionOrigin = "https://manliaoxiaoji.com";
+const stagingOrigin = "https://staging.manliaoxiaoji.com";
+const runtimeAccountInfo = wx.getAccountInfoSync;
+assert.equal(apiConfig.isPinnedStagingPreview, false, "the shipping build must be production by default");
+assert.equal(apiConfig.isPinnedStagingTrial, false);
 
+runtimeEnvVersion = "develop";
+assert.equal(apiConfig.getApiBaseUrl(), productionOrigin, "development defaults to production");
 storage.set("xinqing_api_env", "local");
 storage.set("xinqing_api_base_url", "http://attacker.invalid");
-for (const envVersion of ["develop", "trial"]) {
+assert.equal(apiConfig.getApiBaseUrl(), "http://attacker.invalid", "only development supports API overrides");
+for (const envVersion of ["trial", "release", "unknown"]) {
   runtimeEnvVersion = envVersion;
-  assert.equal(apiConfig.getApiBaseUrl(), "https://staging.manliaoxiaoji.com");
-  assert.throws(() => auth.enterGuest(), /暂不开放游客模式/u);
-}
-for (const envVersion of ["release", "unknown"]) {
-  runtimeEnvVersion = envVersion;
-  assert.equal(apiConfig.getApiBaseUrl(), "");
+  assert.equal(apiConfig.getApiBaseUrl(), productionOrigin, `${envVersion} cannot override production HTTPS`);
+  assert.equal(isOwnerPreview(), false);
 }
 wx.getAccountInfoSync = () => { throw new Error("unavailable"); };
-assert.equal(apiConfig.getApiBaseUrl(), "");
-wx.getAccountInfoSync = () => ({ miniProgram: { envVersion: runtimeEnvVersion } });
+assert.equal(apiConfig.getApiBaseUrl(), productionOrigin);
+wx.getAccountInfoSync = runtimeAccountInfo;
+runtimeEnvVersion = "release";
+auth.enterGuest();
+assert.equal(auth.isGuest(), true, "the shipping build supports the approved guest entry");
+
+const stagingModule = { exports: {} };
+runInNewContext(readFileSync(apiPathname, "utf8").replace("const STAGING_TRIAL_BUILD = false;", "const STAGING_TRIAL_BUILD = true;"), {
+  module: stagingModule,
+  wx,
+});
+Object.assign(apiConfig, stagingModule.exports);
+try {
+  assert.equal(apiConfig.isPinnedStagingPreview, true);
+  assert.equal(apiConfig.isPinnedStagingTrial, true);
+  for (const envVersion of ["develop", "trial"]) {
+    runtimeEnvVersion = envVersion;
+    assert.equal(apiConfig.getApiBaseUrl(), stagingOrigin, "device storage cannot override the staging endpoint");
+    assert.equal(isOwnerPreview(), true);
+    assert.throws(() => auth.enterGuest(), /暂不开放游客模式/u);
+  }
+  for (const envVersion of ["release", "unknown"]) {
+    runtimeEnvVersion = envVersion;
+    assert.equal(apiConfig.getApiBaseUrl(), "", `${envVersion} cannot make staging requests`);
+  }
+  wx.getAccountInfoSync = () => { throw new Error("unavailable"); };
+  assert.equal(apiConfig.getApiBaseUrl(), "");
+} finally {
+  Object.assign(apiConfig, productionConfig);
+  wx.getAccountInfoSync = runtimeAccountInfo;
+}
 runtimeEnvVersion = "develop";
-assert.equal(apiConfig.getApiBaseUrl(), "https://staging.manliaoxiaoji.com", "device storage cannot choose an API origin");
 
 const { request } = require("../miniprogram-project/utils/request.js");
 let pendingRequest;

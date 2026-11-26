@@ -196,29 +196,52 @@ async function main() {
       assert(!urgent.systemMessage.content.includes("12110"), "An unknown location cannot authorize a regional resource");
       assert.equal(urgent.systemMessage.role, "system");
 
-      const { chatPreviewWaitMs, startChatSupervisionPreview } = await import("../services/ai/chatSupervisionPreview");
+      const { chatSupervisionWaitMs, startChatSupervision } = await import("../services/ai/chatSupervisionPreview");
       const { workAsyncStorage } = await import("next/dist/server/app-render/work-async-storage.external.js");
       const { POST: openGuestSession } = await import("../app/api/chat/guest/session/route");
       const { POST: sendGuestReply } = await import("../app/api/chat/guest/route");
-      assert.equal(chatPreviewWaitMs(), undefined);
+      const environment: Record<string, string | undefined> = process.env;
+      const modeKeys = ["NODE_ENV", "APP_ENV", "CHAT_SUPERVISION_PREVIEW", "CHAT_SUPERVISION_ENABLED"] as const;
+      const originalMode = modeKeys.map((key) => environment[key]);
+      const setMode = (...values: Array<string | undefined>) => {
+        for (const [index, key] of modeKeys.entries()) {
+          const value = values[index];
+          if (value === undefined) delete environment[key];
+          else environment[key] = value;
+        }
+      };
       const realNow = performance.now.bind(performance);
       let elapsedOffset = 0;
       let expireDuringUnderstanding = false;
       const nowDescriptor = Object.getOwnPropertyDescriptor(performance, "now");
       try {
-        process.env.CHAT_SUPERVISION_PREVIEW = "true";
-        process.env.APP_ENV = "production";
-        assert.equal(startChatSupervisionPreview(), undefined);
-        delete process.env.APP_ENV;
-        assert.equal(chatPreviewWaitMs(), 22_000);
-        assert.deepEqual(startChatSupervisionPreview()?.options.limits, {
+        for (const mode of [
+          ["development", "development", undefined, "true"],
+          ["development", "production", "true", "true"],
+          ["production", "development", "true", "true"],
+          ["production", undefined, "true", "true"],
+          ["production", "production", "true", undefined],
+          ["production", "production", "true", "false"],
+          ["production", "production", "true", "TRUE"],
+        ]) {
+          setMode(...mode);
+          assert.equal(chatSupervisionWaitMs(), undefined);
+          assert.equal(startChatSupervision(), undefined);
+        }
+        const expectedLimits = {
           totalMs: 18_000, classificationMs: 5_000, requestMs: 8_000, reviewMs: 5_000, transientRetries: 1,
-        });
+        };
+        setMode("production", "production", undefined, "true");
+        assert.equal(chatSupervisionWaitMs(), 22_000);
+        assert.deepEqual(startChatSupervision()?.options.limits, expectedLimits);
+        setMode("development", "development", "true");
+        assert.equal(chatSupervisionWaitMs(), 22_000);
+        assert.deepEqual(startChatSupervision()?.options.limits, expectedLimits);
         Object.defineProperty(performance, "now", { configurable: true, value: () => realNow() + elapsedOffset });
         const calls: string[] = [];
         globalThis.fetch = async (url, init) => {
           assert.equal(String(url), `${endpoint}/chat/completions`);
-          const { temperature } = JSON.parse(String(init?.body));
+          const { temperature, messages } = JSON.parse(String(init?.body));
           const reply = (text: string) => Response.json({ choices: [{ message: { content: text } }] });
           if (temperature === 0.1) {
             calls.push("understanding");
@@ -226,6 +249,11 @@ async function main() {
             return reply("{}");
           }
           if (temperature === 0) {
+            if (messages[0]?.content.includes("Safety 风险分诊器")) {
+              calls.push("legacy-safety");
+              // Distinguish legacy fail-closed behavior from the valid supervised classifier.
+              return reply("{}");
+            }
             calls.push("classification");
             return reply(JSON.stringify({ route: "ordinary", currentness: "current", subject: "none", evidence: [] }));
           }
@@ -243,8 +271,9 @@ async function main() {
               body: JSON.stringify({ turnId, content: "你好。" }),
             },
           ), { params: Promise.resolve({ sessionId: session.id }) }));
-          assert.equal(response.status, expectedStatus);
-          return (await response.json()).data;
+          const payload = await response.json();
+          assert.equal(response.status, expectedStatus, JSON.stringify({ calls, status: payload.data?.status, code: payload.data?.systemStatus?.code }));
+          return payload.data;
         };
         const timely = await send(`b5-preview-${randomUUID()}`, 201);
         assert.equal(timely.status, "committed");
@@ -260,24 +289,53 @@ async function main() {
         assert.equal(exhausted.systemMessage.supportFromAssistant, true);
 
         calls.length = 0;
+        expireDuringUnderstanding = false;
         const guestHeaders = { "content-type": "application/json", "x-guest-transport": "mini" };
         const guestStart = await openGuestSession(new NextRequest("http://localhost/api/chat/guest/session", {
           method: "POST", headers: guestHeaders, body: "{}",
         }));
         assert.equal(guestStart.status, 200);
         const { data: guest } = await guestStart.json();
-        const guestReply = await sendGuestReply(new NextRequest("http://localhost/api/chat/guest", {
-          method: "POST", headers: { ...guestHeaders, "x-guest-credential": guest.credential },
-          body: JSON.stringify({ conversationId: guest.conversationId, turnId: `b5-guest-${randomUUID()}`, content: "你好。" }),
-        }));
-        assert.equal(guestReply.status, 200);
-        const { data: guestAnswer } = await guestReply.json();
+        const sendGuest = async (managed: boolean) => {
+          const response = await sendGuestReply(new NextRequest("http://localhost/api/chat/guest", {
+            method: "POST",
+            headers: managed ? { ...guestHeaders, "x-guest-credential": guest.credential } : { "content-type": "application/json" },
+            body: JSON.stringify({ ...(managed ? { conversationId: guest.conversationId } : {}), turnId: `b5-guest-${randomUUID()}`, content: "你好。" }),
+          }));
+          assert.equal(response.status, 200);
+          const { data: answer } = await response.json();
+          return answer;
+        };
+        const guestAnswer = await sendGuest(true);
         assert.equal(guestAnswer.status, "committed");
         assert.equal(guestAnswer.assistantMessage.unverifiedInteraction, true);
         assert.deepEqual(calls.sort(), ["classification", "generation"]);
+
+        for (const enabled of [undefined, "false", "true"]) {
+          setMode("production", "production", "true", enabled);
+          const supervised = enabled === "true";
+          calls.length = 0;
+          const production = await send(`b5-production-${randomUUID()}`, supervised ? 201 : 200);
+          assert.equal(production.status, supervised ? "committed" : "failed");
+          if (!supervised) assert.equal(production.systemStatus.code, "SAFETY_BLOCKED");
+          assert.deepEqual(calls.sort(), supervised
+            ? ["classification", "experience", "generation", "understanding"]
+            : ["experience", "legacy-safety", "understanding"]);
+
+          calls.length = 0;
+          const managed = await sendGuest(true);
+          assert.equal(managed.status, supervised ? "committed" : "failed");
+          if (supervised) assert.equal(managed.assistantMessage.unverifiedInteraction, true);
+          else assert.equal(managed.systemStatus.code, "SAFETY_BLOCKED");
+          assert.deepEqual(calls.sort(), supervised ? ["classification", "generation"] : ["legacy-safety"]);
+        }
+        calls.length = 0;
+        const legacy = await sendGuest(false);
+        assert.equal(legacy.status, "failed");
+        assert.equal(legacy.systemStatus.code, "SAFETY_BLOCKED");
+        assert.deepEqual(calls, ["legacy-safety"]);
       } finally {
-        delete process.env.CHAT_SUPERVISION_PREVIEW;
-        delete process.env.APP_ENV;
+        setMode(...originalMode);
         if (nowDescriptor) Object.defineProperty(performance, "now", nowDescriptor);
         else Reflect.deleteProperty(performance, "now");
       }

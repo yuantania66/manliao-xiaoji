@@ -120,6 +120,19 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
   return {
     signal,
     cancel: () => cancellation.abort(),
+    async useOptionalInterpretation<T>(work: (signal: AbortSignal) => Promise<T>, fallback: () => T) {
+      const optional = new AbortController();
+      const interpretation = work(AbortSignal.any([signal, optional.signal]));
+      return Promise.race([
+        interpretation,
+        classification.then(result => {
+          if (!result.ok || result.value.route === "ordinary") return interpretation;
+          const local = fallback();
+          optional.abort();
+          return local;
+        }),
+      ]);
+    },
     // Each candidate stage enforces the deadline once cleanup can retain its evidence.
     waitForTurn: <T>(work: () => Promise<T>) => runUntilAborted(deadline, work, turnExpired, () => !finishing),
     async holdBeforeGeneration() {

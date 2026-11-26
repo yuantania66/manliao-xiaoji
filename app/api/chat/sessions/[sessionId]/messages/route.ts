@@ -10,7 +10,7 @@ import { prisma } from "@/lib/prisma";
 import { parsePagination, requireNonEmptyString } from "@/lib/validation";
 import { createReviewedChatReply, presentRecoveryApology, presentTerminalChatSupport, recoveryApologyMessageSelect } from "@/services/ai/chatReplyService";
 import { isCommittedPublicationOnly } from "@/services/ai/chatExecutionLifecycle";
-import { startChatSupervisionPreview } from "@/services/ai/chatSupervisionPreview";
+import { startChatSupervision } from "@/services/ai/chatSupervisionPreview";
 import { ensureProactiveChatGreeting } from "@/services/chat/proactiveGreetingService";
 import { extractExperienceFromChatMessage } from "@/services/experience/experienceExtractorService";
 import { createRawMemoryFromChatMessage } from "@/services/memory/rawMemoryService";
@@ -434,7 +434,7 @@ export async function POST(
       return created;
     });
 
-    const preview = startChatSupervisionPreview();
+    const supervision = startChatSupervision();
     if (userMessageCreated) await createRawMemoryFromChatMessage({
       chatMessageId: message.id,
       metadata: { source: "chat_api_user_message" },
@@ -449,7 +449,7 @@ export async function POST(
       content,
       createdAt: message.createdAt,
       recentMessages: serializedRecentMessages,
-      signal: preview?.signal,
+      signal: supervision?.signal,
     });
     const baseUnderstandingContext = await buildStructuredRagContext({
       userId: user.id,
@@ -482,7 +482,7 @@ export async function POST(
       understandingContext,
       episodeMemoryCandidates,
       includeDebugTrace,
-      supervision: preview?.options,
+      supervision: supervision?.options,
     });
 
     const writtenUnderstanding = userMessageCreated ? await writeUnderstandingExtraction({
@@ -512,7 +512,7 @@ export async function POST(
       messageId: message.id,
       content,
       createdAt: message.createdAt,
-      signal: preview?.signal,
+      signal: supervision?.signal,
     }).catch((error) => {
       console.error("experience extraction failed", error);
     });

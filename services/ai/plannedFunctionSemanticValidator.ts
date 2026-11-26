@@ -447,6 +447,7 @@ export const defaultPlannedFunctionSemanticProvider = async (
       messages: outboundMessages,
       temperature: 0,
       responseFormat: "json_object",
+      egressResponseKind: "planned_function",
     });
   };
   const first = await callOnce(messages);
