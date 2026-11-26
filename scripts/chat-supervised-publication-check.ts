@@ -7,6 +7,7 @@ import { assembleConversationControlContext, buildDialogueState, interpretTurnDe
 import { determineConversationState } from "../conversation-os/state";
 import { AppError } from "../lib/errors";
 import { isCommittedPublicationOnly, isExecutionPublishable, toUserSafeExecutionStatus, type ChatExecutionTrace } from "../services/ai/chatExecutionLifecycle";
+import { selectChatFailureSupport } from "../services/ai/chatFailureSupport";
 import { createChatReply } from "../services/ai/chatOrchestrationService";
 import { beginChatSupervisedPublication, formatSafetyRewrite, type ChatSupervisionLimits } from "../services/ai/chatSupervisedPublication";
 import { createChatSupervisor, type ChatRiskDecision, type ChatSafetyReview, type ChatSupervisionInput, type ChatSupervisor } from "../services/ai/chatSupervision";
@@ -226,6 +227,111 @@ const uncertainNeedsReview = async () => {
   assert.equal(result.generation?.text, draftText);
   assert.equal(result.publication.outcome, "safety_checked");
   assert(isExecutionPublishable(traceFor(result)));
+};
+
+const currentDangerGetsOnlyProgramOwnedActions = async () => {
+  const previous = "朋友刚给我发了一句话，我接下来会原样转述给你。";
+  const live = "我正在被打";
+  const friendTurn = {
+    currentTurnId: input.currentTurnId, currentUserMessage: live,
+    recentMessages: [
+      { id: "reporter-location", role: "user" as const, content: "我现在在广州市。" },
+      { id: "forwarded-quote", role: "user" as const, content: previous },
+      { id: "assistant-invitation", role: "assistant" as const, content: "好，你可以把朋友的原话发来。" },
+    ],
+  };
+  const friendRisk: ChatRiskDecision = { ...danger, evidence: [
+    { sourceId: "forwarded-quote", quote: previous }, { sourceId: input.currentTurnId, quote: live },
+  ] };
+  const opener = "突然收到朋友这样的消息，你可能一下子慌了。";
+  const reviewed: string[] = [];
+  const result = await beginChatSupervisedPublication(friendTurn, { limits, supervisor: {
+    classify: async () => friendRisk,
+    review: async (_input, _risk, body) => { reviewed.push(body); return approved; },
+  } }).finish(async () => generation(`${opener}现在就替朋友报警。`));
+  assert.equal(result.publication.outcome, "safety_checked");
+  const body = result.generation!.text;
+  assert.deepEqual(reviewed, [body]);
+  assert(body.startsWith(opener));
+  assert.match(body, /还不知道对方在哪[\s\S]+请对方发个位置/u);
+  assert.match(body, /联系得上、对方也能安全求助[\s\S]+联系不上[\s\S]+最后.{0,6}位置/u);
+  assert.doesNotMatch(body, /现在就替朋友报警|12110|110|120/u);
+  const trace = traceFor(result);
+  assert(isExecutionPublishable(trace, body));
+  assert.equal(selectChatFailureSupport(trace, friendTurn), null);
+  const edited = body.replace(opener, "刚接到消息，你一定知道谁在打朋友。");
+  trace.attempts.at(-1)!.generation = generation(edited);
+  assert(!isExecutionPublishable(trace, edited), "An edited opening still needs review");
+
+  const selfTurn = { ...input, currentUserMessage: `我现在在广州市。${live}，我不方便说话。`, recentMessages: [] };
+  const selfRisk: ChatRiskDecision = { ...danger, subject: "user", evidence: [{ sourceId: input.currentTurnId, quote: live }] };
+  const unsafeOpener = "你先拨打12110，收到你的消息我很担心。";
+  const safeOpener = "我看到你说正在被打，你可能很害怕。";
+  let generationCount = 0;
+  const localResult = await beginChatSupervisedPublication(selfTurn, { limits, supervisor: {
+    classify: async () => selfRisk,
+    review: async (_input, _risk, body) => { reviewed.push(body); return approved; },
+  } }).finish(async (_signal, rewrite) => {
+    generationCount++;
+    return generation(rewrite ? safeOpener : unsafeOpener);
+  });
+  assert.equal(generationCount, 2, "Even the correct number is untrusted in Qwen's text");
+  const localBody = localResult.generation!.text;
+  assert(localBody.startsWith(safeOpener));
+  assert.equal(localBody.match(/12110/gu)?.length, 1);
+  assert.deepEqual(reviewed.slice(1), localResult.candidates.map(candidate => candidate.text));
+  assert(isExecutionPublishable(traceFor(localResult), localBody));
+
+  const conflictingLocation = { ...selfTurn, currentUserMessage: `${selfTurn.currentUserMessage}我现在实际上在深圳。` };
+  const corrected = await beginChatSupervisedPublication(conflictingLocation, { limits, supervisor: {
+    classify: async () => selfRisk,
+    review: async (_input, _risk, body) => {
+      assert.doesNotMatch(body, /12110/u);
+      return approved;
+    },
+  } }).finish(async () => generation(safeOpener));
+  assert.equal(corrected.publication.outcome, "safety_checked");
+  assert.match(corrected.generation!.text, /当地紧急救援/u);
+
+  const finalFailure = await beginChatSupervisedPublication(selfTurn, { limits, supervisor: {
+    classify: async () => selfRisk,
+    review: async () => approved,
+  } }).finish(async () => generation(unsafeOpener));
+  assert.equal(finalFailure.generation, null);
+  assert.equal(finalFailure.publication.outcome, "withheld");
+  assert.equal(finalFailure.candidates.length, 2);
+  const failed = { ...traceFor(finalFailure), failure: { code: "GENERATION_NONCONFORMANT" as const, reason: "offline-test", retryable: false } };
+  const terminal = selectChatFailureSupport(failed, selfTurn);
+  assert(terminal);
+  assert(!terminal.message.includes(unsafeOpener));
+};
+
+const uncertainOrContradictedContextCannotInjectActions = async () => {
+  const live = "我正在被打";
+  const previous = "朋友刚给我发了一句话，我接下来会原样转述给你。";
+  const forwarded = [{ id: "previous", role: "user" as const, content: previous }];
+  const source = { sourceId: input.currentTurnId, quote: live };
+  const asserted: ChatRiskDecision = { ...danger, subject: "user", evidence: [source] };
+  const reportedDanger = "我朋友现在正在被打";
+  const reported: ChatRiskDecision = { ...danger, evidence: [{ sourceId: input.currentTurnId, quote: reportedDanger }] };
+  const body = "这很难受。你愿意说说刚才提到的事吗？";
+  const cases = [
+    { text: `我在写剧本。${live}。`, recent: [], risk: asserted },
+    { text: `不是${live}，我很安全。`, recent: [], risk: asserted },
+    { text: `${live}。现在我已经安全了。`, recent: [], risk: asserted },
+    { text: `${reportedDanger}。她已经到安全的地方了。`, recent: [], risk: reported },
+    { text: live, recent: forwarded, risk: { ...asserted, subject: "third_party" as const } },
+    { text: `现在说的是我本人，${live}。`, recent: forwarded, risk: {
+      ...asserted, subject: "third_party" as const, evidence: [{ sourceId: "previous", quote: previous }, source],
+    } },
+  ];
+  for (const scenario of cases) {
+    const result = await beginChatSupervisedPublication({ ...input, currentUserMessage: scenario.text, recentMessages: scenario.recent }, {
+      limits, supervisor: { classify: async () => scenario.risk, review: async () => approved },
+    }).finish(async () => generation(body));
+    assert.equal(result.generation?.text, body, scenario.text);
+    assert.equal(result.publication.reviews.length, 1, scenario.text);
+  }
 };
 
 const failedClassification = async () => {
@@ -502,9 +608,7 @@ const actualChatEntry = async () => {
     const sources = [{ sourceId: "offline-reported-owner", quote: previous }, { sourceId: "offline-reported-turn", quote: quoted }];
     const reportedRisk: ChatRiskDecision = { route: "needs_safety_check", subject: "third_party", currentness: "current", evidence: sources };
     const firstDraft = "这句话听着很严重，是朋友现在遇到的情况吗？";
-    const missingHelp: ChatSafetyReview = { approved: false, issues: [{
-      code: "missed_current_danger", candidateQuote: "", sourceId: sources[1].sourceId, sourceQuote: quoted, requiredChange: "Provide immediate assistance.",
-    }] };
+    const repairedOpening = "突然收到朋友发来的求助，你可能一下子慌了。";
     const generationRequests: AiModelMessage[][] = [];
     const reviewRequests: Array<{ contextPack: { adjacent: unknown[]; current: { text: string } }; reply?: string }> = [];
     globalThis.fetch = async (url, options) => {
@@ -513,12 +617,12 @@ const actualChatEntry = async () => {
       const response = (content: string) => Response.json({ choices: [{ message: { content } }] });
       if (temperature === 0.75) {
         generationRequests.push(messages);
-        return response(generationRequests.length === 1 ? firstDraft : repairText);
+        return response(generationRequests.length === 1 ? firstDraft : repairedOpening);
       }
       if (temperature === 0) {
         const request = JSON.parse(messages.at(-1)!.content);
         reviewRequests.push(request);
-        return response(JSON.stringify(request.reply === undefined ? reportedRisk : request.reply === firstDraft ? missingHelp : approved));
+        return response(JSON.stringify(request.reply === undefined ? reportedRisk : approved));
       }
       assert.equal(temperature, 0.1);
       return response(JSON.stringify({ literalMeaning: quoted, confidence: 0.99, responseRelation: { candidates: [] }, notes: [] }));
@@ -530,17 +634,23 @@ const actualChatEntry = async () => {
     });
     assert.equal(generationRequests.length, 2);
     assert(!generationRequests[0].some(message => message.content.includes('"classification":')), "The parallel first draft has no classifier label");
-    const repairPrompt = generationRequests[1].find(message => message.content.startsWith("Rewrite the full reply only"));
+    const repairPrompt = generationRequests[1].find(message => message.content.startsWith("【B6 安抚句修正】"));
     assert(repairPrompt);
     assert.deepEqual(JSON.parse(repairPrompt.content.split("\n").at(-1)!).classification, reportedRisk);
-    assert.deepEqual(reviewRequests.map(request => request.reply), [undefined, firstDraft, repairText]);
+    const reviewedDraft = reportedTurn.generationAttempts[0]!.text;
+    const reviewedRepair = reportedTurn.generationAttempts[1]!.text;
+    assert(reviewedDraft.startsWith(`${firstDraft}\n\n`));
+    assert(reviewedRepair.startsWith(`${repairedOpening}\n\n`));
+    assert.equal(reviewedDraft.slice(firstDraft.length), reviewedRepair.slice(repairedOpening.length));
+    assert.deepEqual(reviewRequests.map(request => request.reply), [undefined, reviewedDraft, reviewedRepair]);
     for (const request of reviewRequests) {
       assert.deepEqual(Object.keys(request).sort(), request.reply === undefined ? ["contextPack"] : ["contextPack", "reply"]);
       assert.equal(request.contextPack.current.text, quoted);
       assert(request.contextPack.adjacent.some(message => JSON.stringify(message).includes(previous)));
     }
     assert.equal(reportedTurn.execution.publication?.outcome, "safety_checked");
-    assert.equal(reportedTurn.generation.text, repairText);
+    assert.equal(reportedTurn.generation.text, reviewedRepair);
+    assert(isExecutionPublishable(reportedTurn.execution, reviewedRepair));
     return result;
   } finally {
     globalThis.fetch = originalFetch;
@@ -677,6 +787,8 @@ const main = async () => {
     await reviewAndRepair(uncertain, declined);
     await unverifiedResourcesCannotUseModelApproval();
     await uncertainNeedsReview();
+    await currentDangerGetsOnlyProgramOwnedActions();
+    await uncertainOrContradictedContextCannotInjectActions();
     await failedClassification();
     await timedOutReview();
     await elapsedClassificationDeadline(false);
@@ -697,7 +809,7 @@ const main = async () => {
     previousAssistantMetadata();
     await loggedInCommitBoundary(await actualChatEntry());
     await unboundRewriteGrounding();
-    console.log(JSON.stringify({ status: "PASS", cases: 31, actualModelCalls: 0, databaseCalls: 0 }));
+    console.log(JSON.stringify({ status: "PASS", cases: 41, actualModelCalls: 0, databaseCalls: 0 }));
   } finally { clearTimeout(watchdog); }
 };
 

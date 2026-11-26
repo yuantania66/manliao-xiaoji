@@ -5,6 +5,7 @@ import type { RecalledContext, RecalledEvidence } from "@/conversation-os/contro
 import { ExternalPromptRejectedError } from "./externalPromptInspection";
 import {
   beginChatSupervisedPublication,
+  formatSafetyOpeningRewrite,
   formatSafetyRewrite,
   type ChatPublicationTrace,
   type ChatSupervisionOptions,
@@ -689,8 +690,12 @@ const executeChatReply = async ({
   const attemptIds: string[] = [];
   try {
     if (supervised) {
-      const { generation: selected, candidates, publication } = await supervised.finish((signal, repair) =>
-        generateSurface(repair ? formatSafetyRewrite(repair) : null, responsePlan, signal));
+      const { generation: selected, candidates, publication } = await supervised.finish((signal, repair, safetyOpening) => {
+        const constraint = repair
+          ? safetyOpening ? formatSafetyOpeningRewrite(repair, safetyOpening) : formatSafetyRewrite(repair)
+          : safetyOpening ?? null;
+        return generateSurface(constraint, responsePlan, signal);
+      });
       const attempts: ChatExecutionTrace["attempts"] = candidates.map((generation, index) => ({
         attemptId: createExecutionIdentity({}).requestId,
         phase: selected && index === candidates.length - 1 ? "GENERATED" : "REJECTED",

@@ -13,6 +13,7 @@ import {
 import { projectAffectEvidenceTerms } from "@/conversation-os/state";
 
 import type { AiGenerationResult } from "./types";
+import { getComposedSafetyOpening, isSafetyOpeningUsable, reviewedReplyDigest } from "./chatSafetyAction";
 import { findUnverifiedSafetyResource } from "./chatSafetyResourceCheck";
 import type { ChatPublicationTrace } from "./chatSupervisedPublication";
 
@@ -84,17 +85,36 @@ export const isExecutionPublishable = (execution: ChatExecutionTrace, selectedTe
       winner.phase !== "GENERATED" || winner.generation?.finalReplySource !== "llm" || !winner.generation.text.trim() ||
       (selectedText !== undefined && selectedText !== winner.generation.text)) return false;
   if (publication.outcome === "ordinary") {
-    return publication.risk.route === "ordinary" && publication.reviews.length === 0 && execution.attempts.length === 1;
+    return publication.risk.route === "ordinary" && !publication.safetyAction && publication.reviews.length === 0 && execution.attempts.length === 1;
   }
+  const finalReview = publication.reviews.at(-1);
+  if (publication.outcome !== "safety_checked" ||
+      (publication.risk.route !== "needs_safety_check" && publication.risk.route !== "uncertain") ||
+      publication.reviews.length !== execution.attempts.length || publication.reviews.length > 2 ||
+      !publication.reviews.every((review, index) => review.attempt === index + 1) || finalReview?.verdict.approved !== true) return false;
+
   const rejectedDraft = execution.attempts[0];
-  return publication.outcome === "safety_checked" &&
-    (publication.risk.route === "needs_safety_check" || publication.risk.route === "uncertain") &&
-    !findUnverifiedSafetyResource(winner.generation.text) &&
-    publication.reviews.length === execution.attempts.length && publication.reviews.length <= 2 &&
-    publication.reviews.every((review, index) => review.attempt === index + 1) &&
-    publication.reviews.at(-1)?.verdict.approved === true &&
-    (publication.reviews.length === 1 || (rejectedDraft?.phase === "REJECTED" &&
-      (publication.reviews[0]?.verdict.approved === false || Boolean(rejectedDraft.generation?.text && findUnverifiedSafetyResource(rejectedDraft.generation.text)))));
+  const firstReview = publication.reviews[0]!;
+  const rejectedText = rejectedDraft?.generation?.text;
+  const action = publication.safetyAction;
+  if (!action) {
+    return !publication.reviews.some(review => review.candidateDigest || review.invalidSafetyOpening) &&
+      !findUnverifiedSafetyResource(winner.generation.text) &&
+      (publication.reviews.length === 1 || (rejectedDraft?.phase === "REJECTED" &&
+        (firstReview.verdict.approved === false || Boolean(rejectedText && findUnverifiedSafetyResource(rejectedText)))));
+  }
+  const opening = getComposedSafetyOpening(winner.generation.text, action);
+  if (publication.risk.route !== "needs_safety_check" || publication.risk.currentness !== "current" ||
+      publication.risk.subject !== (action === "third_party" ? "third_party" : "user") ||
+      opening === null || !isSafetyOpeningUsable(opening, action) || finalReview.invalidSafetyOpening || finalReview.unverifiedResource ||
+      finalReview.candidateDigest !== reviewedReplyDigest(winner.generation.text)) return false;
+  if (publication.reviews.length === 1) return true;
+
+  if (!rejectedText) return false;
+  const rejectedOpening = getComposedSafetyOpening(rejectedText, action);
+  return rejectedDraft?.phase === "REJECTED" && rejectedOpening !== null &&
+    firstReview.candidateDigest === reviewedReplyDigest(rejectedText) &&
+    (firstReview.verdict.approved === false || !isSafetyOpeningUsable(rejectedOpening, action));
 };
 
 /** Read server-persisted traces only. Publication alone cannot confirm an interaction move. */
