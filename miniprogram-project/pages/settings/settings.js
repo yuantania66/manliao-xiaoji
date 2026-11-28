@@ -21,7 +21,6 @@ Page({
   logout() {
     if (!this.data.isAuthenticated) return;
     clearAuth();
-    wx.removeStorageSync("xinqingGuestMode");
     wx.removeStorageSync("xinqingMiniChatMessages");
     wx.removeStorageSync("xinqingMiniNotes");
     wx.showToast({ title: "已退出登录", icon: "none" });

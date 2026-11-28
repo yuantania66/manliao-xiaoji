@@ -58,8 +58,6 @@ assert.equal(getIdentityAt(-1, -1).nickname.length > 0, true);
 
 const future = new Date(Date.now() + 60000).toISOString();
 let storedAuth = null;
-let guest = false;
-let guestProfile = null;
 let pageDefinition;
 let redirected = "";
 let sendCalls = 0;
@@ -105,25 +103,26 @@ assert.notEqual(drawGuestIdentity(previousId).id, previousId);
 assert.equal(getGuestAvatarPath("../private"), "");
 storage.clear();
 global.Page = (definition) => { pageDefinition = definition; };
-require.cache[require.resolve("../miniprogram-project/api/auth.js")] = { exports: {
+require.cache[require.resolve("../miniprogram-project/api/auth.js")] = { loaded: true, exports: {
   abandonProfileSession: (token) => { abandonCalls += 1; assert.ok(token); return abandonImpl(); },
   loginWithPhone: ({ phone }) => { loginCalls += 1; assert.equal(phone, "13800000000"); return Promise.resolve(nextAuth); },
   sendCode: ({ phone }) => { sendCalls += 1; assert.equal(phone, "13800000000"); return Promise.resolve(); },
   uploadProfileAvatar: () => { uploadCalls += 1; return uploadImpl(); },
   updateMe: (body) => { updateCalls += 1; updateBody = body; return Promise.resolve({ user: { id: "new", nickname: body.nickname ?? storedAuth?.user?.nickname ?? null, avatarUrl: body.avatarUploadId ? "/avatar" : (storedAuth?.user?.avatarUrl || null) } }); },
   discardProfileAvatar: () => Promise.resolve(),
-  downloadProfileAvatar: () => Promise.resolve("wxfile://downloaded-avatar.jpg")
+  downloadProfileAvatar: () => Promise.resolve("wxfile://downloaded-avatar.jpg"),
+  getCachedProfileAvatar: () => ""
 } };
 let identityGeneration = 0;
 const captureAuthAuthority = () => storedAuth ? { generation: identityGeneration, token: storedAuth.token, userId: storedAuth.user.id } : null;
 const isCurrentAuthAuthority = (value) => Boolean(value && storedAuth && value.generation === identityGeneration && value.token === storedAuth.token && value.userId === storedAuth.user.id);
-require.cache[require.resolve("../miniprogram-project/utils/auth.js")] = { exports: {
-  clearAuth: () => { storedAuth = null; identityGeneration += 1; }, enterGuest: () => { guest = true; identityGeneration += 1; }, getAuth: () => storedAuth, saveAuth: (auth) => { storedAuth = auth; identityGeneration += 1; },
+require.cache[require.resolve("../miniprogram-project/utils/auth.js")] = { loaded: true, exports: {
+  clearAuth: () => { storedAuth = null; identityGeneration += 1; }, getAuth: () => storedAuth, saveAuth: (auth) => { storedAuth = auth; identityGeneration += 1; },
   captureAuthAuthority, isCurrentAuthAuthority,
   isCurrentAuthFailure: () => false,
-  captureIdentityAuthority: () => ({ generation: identityGeneration, auth: captureAuthAuthority(), guest }),
-  isCurrentIdentityAuthority: (value) => Boolean(value && value.generation === identityGeneration && value.guest === guest && (value.auth ? isCurrentAuthAuthority(value.auth) : !storedAuth)),
-  isGuest: () => guest, setGuestProfile: (profile) => { guestProfile = profile; }, updateCachedUser: (_id, user) => { storedAuth = { ...storedAuth, user }; }
+  captureIdentityAuthority: () => ({ generation: identityGeneration, auth: captureAuthAuthority(), guest: false }),
+  isCurrentIdentityAuthority: (value) => Boolean(value && value.generation === identityGeneration && value.guest === false && (value.auth ? isCurrentAuthAuthority(value.auth) : !storedAuth)),
+  isGuest: () => false, updateCachedUser: (_id, user) => { storedAuth = { ...storedAuth, user }; }
 } };
 require.cache[require.resolve("../miniprogram-project/utils/wechat-login.js")] = { exports: { authenticateWithWechat: () => { wechatLoginCalls += 1; return Promise.resolve(nextAuth); } } };
 require.cache[require.resolve("../miniprogram-project/utils/wechat-phone-login.js")] = { exports: { authenticateWithWechatPhone: () => { wechatPhoneCalls += 1; return Promise.resolve(nextAuth); }, getWechatPhoneCode: (detail) => { if (!detail?.code) throw new Error("没有取得手机号"); return detail.code; } } };
@@ -134,8 +133,252 @@ require.cache[require.resolve("../miniprogram-project/utils/login-time-backgroun
   getLoginBackgroundTopColor: () => "#ddd5c3"
 } };
 require("../miniprogram-project/pages/auth/auth.js");
-const makePage = () => ({ ...pageDefinition, data: { ...pageDefinition.data }, setData(values) { Object.assign(this.data, values); } });
+const makePage = (definition = pageDefinition) => ({ ...definition, data: { ...definition.data }, setData(values) { Object.assign(this.data, values); } });
 const settle = async () => { for (let index = 0; index < 5; index += 1) await new Promise((resolve) => setTimeout(resolve, 0)); };
+
+// Run the guest cases against the actual storage and page modules. The broad
+// login cases use a mock auth module for independent server-response scenarios.
+const checkGuestIdentity = () => {
+  const authModule = require.resolve("../miniprogram-project/utils/auth.js");
+  const authPage = require.resolve("../miniprogram-project/pages/auth/auth.js");
+  const mePage = require.resolve("../miniprogram-project/pages/me/me.js");
+  const ownerPreviewModule = require.resolve("../miniprogram-project/utils/owner-preview.js");
+  let ownerPreview = false;
+  require.cache[ownerPreviewModule] = { exports: { isOwnerPreview: () => ownerPreview } };
+  const loadActualGuestModules = () => {
+    for (const modulePath of [authModule, authPage, mePage]) delete require.cache[modulePath];
+    const auth = require(authModule);
+    require(authPage);
+    const guestPageDefinition = pageDefinition;
+    require(mePage);
+    return { auth, guestPageDefinition, mePageDefinition: pageDefinition };
+  };
+  let { auth, guestPageDefinition, mePageDefinition } = loadActualGuestModules();
+
+  const guestKey = "xinqingGuestMode";
+  const profileKey = "xinqingGuestProfile";
+  const app = { globalData: {} };
+  let guestWriteFault = "";
+  global.getApp = () => app;
+  Object.assign(wx, {
+    env: { USER_DATA_PATH: "wxfile://usr" },
+    getStorageSync: (key) => {
+      if (key === guestKey && guestWriteFault === "readback-pending") {
+        guestWriteFault = "";
+        throw new Error("synthetic storage read failure after commit");
+      }
+      return structuredClone(storage.get(key));
+    },
+    setStorageSync: (key, value) => {
+      if (key === guestKey && guestWriteFault === "throw") throw new Error("synthetic storage failure");
+      if (key === guestKey && guestWriteFault === "silent") return;
+      storage.set(key, structuredClone(value));
+      if (key === guestKey && guestWriteFault === "readback") guestWriteFault = "readback-pending";
+    },
+    removeStorageSync: (key) => storage.delete(key),
+    showToast: () => undefined,
+    request: () => assert.fail("Guest identity checks must stay local")
+  });
+  const openGuestPage = (options = {}) => {
+    const page = makePage(guestPageDefinition);
+    page.onLoad(options);
+    assert.equal(page.data.stage, "choice");
+    assert.equal(redirected, "");
+    page.togglePrivacy({ detail: { value: ["confirmed"] } });
+    page.showGuestWarning();
+    assert.equal(page.data.stage, "guestWarn");
+    page.showGuestIdentity();
+    assert.equal(page.data.stage, "guestIdentity");
+    return page;
+  };
+  const showMe = () => {
+    const me = makePage(mePageDefinition);
+    me.onLoad({});
+    me.onShow();
+    return me.data;
+  };
+  const failures = [];
+  const check = (label, run) => {
+    storage.clear();
+    redirected = "";
+    ownerPreview = false;
+    guestWriteFault = "";
+    try { run(); } catch (error) {
+      failures.push(new Error(label, { cause: error }));
+    }
+  };
+
+  check("Guest draft survives back navigation and page reopen", () => {
+    const visitor = openGuestPage();
+    const initialAvatar = visitor.data.guestAvatarPath;
+    assert.match(initialAvatar, /^\/assets\/generated-identity\/avatar-\d+\.svg$/u);
+    visitor.inputGuestNickname({ detail: { value: "我的昵称" } });
+    assert.equal(visitor.data.guestAvatarPath, initialAvatar);
+    visitor.backToGuestWarning();
+    visitor.showGuestIdentity();
+    assert.equal(visitor.data.guestNickname, "我的昵称");
+    assert.equal(visitor.data.guestAvatarPath, initialAvatar);
+    visitor.onUnload();
+
+    ({ auth, guestPageDefinition, mePageDefinition } = loadActualGuestModules());
+    const reopened = openGuestPage();
+    assert.equal(reopened.data.guestNickname, "我的昵称");
+    assert.equal(reopened.data.guestAvatarPath, initialAvatar);
+    assert.equal(auth.isGuest(), false, "A draft must not activate guest mode");
+    assert.equal(auth.getGuestProfile(), null, "A draft must not replace the confirmed profile");
+    reopened.randomizeGuest();
+    assert.notEqual(reopened.data.guestAvatarPath, initialAvatar);
+    assert.match(reopened.data.guestNickname, /^游客·/u);
+    reopened.inputGuestNickname({ detail: { value: " " } });
+    reopened.startGuest();
+    assert.match(reopened.data.error, /昵称/u);
+    assert.equal(auth.isGuest(), false);
+    reopened.inputGuestNickname({ detail: { value: "慢慢来" } });
+    reopened.startGuest();
+    assert.equal(auth.isGuest(), true);
+    assert.equal(redirected, "/pages/me/me");
+    const me = showMe();
+    assert.equal(me.profileNickname, "慢慢来");
+    assert.equal(me.guestAvatarPath, reopened.data.guestAvatarPath);
+  });
+
+  check("An approved September guest record restores the original identity", () => {
+    const record = {
+      version: 1, active: true,
+      profile: { nickname: "旧游客昵称", avatarIndex: 37, avatarPath: "/assets/generated-identity/avatar-37.png" }
+    };
+    storage.set(guestKey, record);
+    assert.equal(auth.isGuest(), true);
+    assert.equal(auth.getDataOwner(), "guest");
+    const me = showMe();
+    assert.equal(me.profileNickname, record.profile.nickname);
+    assert.equal(me.guestAvatarPath, getGuestAvatarPath(37));
+    assert.equal(redirected, "");
+
+    const guestLoginChoice = makePage(guestPageDefinition);
+    guestLoginChoice.onLoad({ mode: "login" });
+    assert.equal(guestLoginChoice.data.stage, "choice");
+    assert.equal(redirected, "");
+    assert.equal(auth.isGuest(), true);
+    const guestDefaultEntry = makePage(guestPageDefinition);
+    guestDefaultEntry.onLoad({});
+    assert.equal(redirected, "/pages/me/me");
+
+    storage.set(guestKey, { ...record, active: false });
+    assert.equal(auth.isGuest(), false, "Inactive records must not log in on startup");
+    redirected = "";
+    const visitor = openGuestPage();
+    assert.equal(visitor.data.guestNickname, record.profile.nickname);
+    assert.equal(visitor.data.guestAvatarPath, getGuestAvatarPath(37));
+    assert.equal(auth.isGuest(), false, "Previewing an inactive identity must keep it inactive");
+
+    storage.set(guestKey, record);
+    ownerPreview = true;
+    assert.equal(auth.isGuest(), false, "Owner-only previews must still exclude guests");
+    const blocked = makePage(guestPageDefinition);
+    blocked.onLoad({});
+    blocked.togglePrivacy({ detail: { value: ["confirmed"] } });
+    blocked.showGuestWarning();
+    assert.equal(blocked.data.stage, "choice");
+    assert.equal(redirected, "");
+
+    ownerPreview = false;
+    auth.saveAuth({ token: "synthetic-account", expiresAt: future, user: { id: "other-account" } });
+    assert.equal(auth.getDataOwner(), "authenticated:other-account");
+    assert.equal(auth.isGuest(), false);
+    auth.clearAuth();
+    assert.equal(auth.isGuest(), false, "Logging out must not reactivate the stored guest automatically");
+    const afterLogout = openGuestPage();
+    assert.equal(afterLogout.data.guestNickname, record.profile.nickname);
+    assert.equal(afterLogout.data.guestAvatarPath, getGuestAvatarPath(37));
+  });
+
+  check("Legacy avatar fallback stays local and preserves the split profile's appearance", () => {
+    const nativeProfile = { nickname: "旧版首字", avatarIndex: 2 };
+    storage.set(guestKey, true);
+    storage.set(profileKey, nativeProfile);
+    const splitProfile = showMe();
+    assert.equal(splitProfile.profileNickname, nativeProfile.nickname);
+    assert.equal(splitProfile.guestAvatarPath, "");
+    assert.equal(splitProfile.guestAvatarStyle, getAvatarStyle(2));
+
+    const savedAvatar = "wxfile://usr/xinqing-legacy-guest-avatar.jpg";
+    const setLegacyAvatar = (avatarPath) => {
+      storage.set(guestKey, { version: 1, active: true, profile: { ...nativeProfile, avatarPath } });
+    };
+    setLegacyAvatar(savedAvatar);
+    const storedPhoto = showMe();
+    assert.equal(storedPhoto.profileNickname, nativeProfile.nickname);
+    assert.equal(storedPhoto.guestAvatarPath, savedAvatar);
+    const visitor = openGuestPage({ mode: "login" });
+    assert.equal(visitor.data.guestAvatarPath, savedAvatar);
+
+    for (const unsafePath of ["https://example.invalid/unapproved-avatar.png", "wxfile://usr/../outside.jpg"]) {
+      setLegacyAvatar(unsafePath);
+      const legacyProfile = showMe();
+      assert.equal(legacyProfile.profileNickname, nativeProfile.nickname);
+      assert.equal(legacyProfile.guestAvatarPath, "", "An untrusted avatar path must fall back to the local initial");
+    }
+  });
+
+  check("Failed guest save keeps the confirmed identity and the user's edits", () => {
+    const oldProfile = { nickname: "原来的名字", avatarIndex: 1, illustrationId: 1 };
+    storage.set(guestKey, true);
+    storage.set(profileKey, oldProfile);
+    const visitor = openGuestPage({ mode: "login" });
+    visitor.randomizeGuest();
+    visitor.inputGuestNickname({ detail: { value: "这次的新昵称" } });
+    const intendedAvatar = visitor.data.guestAvatarPath;
+    const beforeSave = structuredClone(storage.get(guestKey));
+    for (const fault of ["throw", "silent"]) {
+      guestWriteFault = fault;
+      assert.doesNotThrow(() => visitor.startGuest());
+      assert.equal(redirected, "");
+      assert.equal(visitor.data.stage, "guestIdentity");
+      assert.match(visitor.data.error, /保存|重试/u);
+      assert.equal(visitor.data.guestNickname, "这次的新昵称");
+      assert.equal(visitor.data.guestAvatarPath, intendedAvatar);
+      assert.deepEqual(storage.get(guestKey), beforeSave);
+      assert.deepEqual(storage.get(profileKey), oldProfile);
+      assert.equal(auth.getGuestProfile()?.nickname, oldProfile.nickname);
+    }
+
+    guestWriteFault = "";
+    visitor.startGuest();
+    assert.equal(redirected, "/pages/me/me");
+    const me = showMe();
+    assert.equal(me.profileNickname, "这次的新昵称");
+    assert.equal(me.guestAvatarPath, intendedAvatar);
+  });
+
+  check("A transient post-commit read failure does not make a saved identity appear to fail", () => {
+    const visitor = openGuestPage();
+    visitor.inputGuestNickname({ detail: { value: "已保存的新昵称" } });
+    const intendedAvatar = visitor.data.guestAvatarPath;
+    guestWriteFault = "readback";
+    visitor.startGuest();
+    assert.equal(guestWriteFault, "", "The immediate read after the successful write must have faulted");
+    assert.equal(visitor.data.error, "");
+    assert.equal(redirected, "/pages/me/me");
+    assert.equal(auth.isGuest(), true);
+    assert.equal(auth.getGuestProfile()?.nickname, "已保存的新昵称");
+    assert.equal(showMe().guestAvatarPath, intendedAvatar);
+  });
+
+  check("An old guest page cannot overwrite a newly signed-in account", () => {
+    const visitor = openGuestPage();
+    visitor.inputGuestNickname({ detail: { value: "未确认的游客" } });
+    const nextUser = { id: "signed-in-after-guest", nickname: "正式账号" };
+    auth.saveAuth({ token: "synthetic-current-session", expiresAt: future, user: nextUser });
+    assert.doesNotThrow(() => visitor.startGuest());
+    assert.equal(redirected, "");
+    assert.equal(auth.getDataOwner(), `authenticated:${nextUser.id}`);
+    assert.equal(auth.getGuestProfile(), null);
+    assert.equal(auth.isGuest(), false);
+  });
+
+  if (failures.length) throw new AggregateError(failures, "Guest identity regressions");
+};
 
 (async () => {
   const page = makePage(); page.onLoad({}); page.showPhoneMethods(); page.loginWechat(); assert.equal(page.data.stage, "choice"); assert.equal(page.data.error, ""); assert.equal(page.data.consentInvalid, true); assert.equal(wechatLoginCalls, 0); assert.equal(wechatPhoneCalls, 0); await settle(); assert.equal(page.data.consentShake, true);
@@ -169,29 +412,7 @@ const settle = async () => { for (let index = 0; index < 5; index += 1) await ne
   const stale = makePage(); const staleAttempt = stale.beginAttempt(); stale.invalidateAttempts(); stale.acceptAuth(staleAttempt, { token: "stale", expiresAt: future, user: { id: "stale", nickname: null, avatarUrl: null, profileCompletedAt: null } }); await settle();
   assert.equal(abandonCalls, 1, "a discarded login result must revoke its server session"); assert.equal(storedAuth?.user?.id, "sms");
 
-  storedAuth = null; redirected = ""; const visitor = makePage(); visitor.togglePrivacy({ detail: { value: ["confirmed"] } }); visitor.showGuestWarning(); visitor.showGuestIdentity();
-  const firstAvatar = visitor.data.guestAvatarPath;
-  visitor.inputGuestNickname({ detail: { value: "我的昵称" } });
-  assert.equal(visitor.data.guestNickname, "我的昵称");
-  assert.equal(visitor.data.guestAvatarPath, firstAvatar);
-  visitor.randomizeGuest();
-  assert.notEqual(visitor.data.guestAvatarPath, firstAvatar);
-  assert.match(visitor.data.guestNickname, /^游客·/u);
-  visitor.inputGuestNickname({ detail: { value: " " } }); visitor.startGuest(); assert.match(visitor.data.error, /昵称/u); assert.equal(guest, false);
-  visitor.inputGuestNickname({ detail: { value: "慢慢来" } }); visitor.startGuest();
-  redirected = "";
-  const guestLoginChoice = makePage(); guestLoginChoice.onLoad({ mode: "login" });
-  assert.equal(guestLoginChoice.data.stage, "choice", "guest login entry must stay on the unified login choice");
-  assert.equal(redirected, "", "guest login entry must not bounce back to Me");
-  assert.equal(guest, true, "opening login must not discard the current guest identity");
-  const guestDefaultEntry = makePage(); guestDefaultEntry.onLoad({});
-  assert.equal(redirected, "/pages/me/me", "ordinary guest entry must still return to the product");
-  assert.equal(guest, true); assert.equal(guestProfile.nickname, "慢慢来"); assert.equal(redirected, "/pages/me/me");
-  assert.equal(getGuestAvatarPath(guestProfile.illustrationId), visitor.data.guestAvatarPath);
-  redirected = ""; const returningGuest = makePage(); returningGuest.onLoad({}); assert.equal(redirected, "/pages/me/me");
-
   storedAuth = null;
-  guest = false;
   redirected = "";
   nextAuth = { token: "saved-profile", expiresAt: future, user: { id: "saved", nickname: "小满", avatarUrl: "/avatar/saved", profileCompletedAt: future } };
   const savedProfileLogin = makePage();
@@ -204,5 +425,6 @@ const settle = async () => { for (let index = 0; index < 5; index += 1) await ne
   assert.equal(storedAuth.user.id, "saved");
   assert.equal(redirected, "/pages/me/me", "A successful login with a saved complete profile skips the setup page");
   assert.equal(updateCalls, updatesBeforeRelogin, "Re-login must not overwrite saved profile data");
+  checkGuestIdentity();
   console.log("Unified auth-flow checks passed.");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

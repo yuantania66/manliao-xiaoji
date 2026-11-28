@@ -3,6 +3,7 @@ const { getGuestAvatarPath } = require("./guest-identity");
 const AUTH_KEY = "xinqingAuth";
 const GUEST_KEY = "xinqingGuestMode";
 const GUEST_PROFILE_KEY = "xinqingGuestProfile";
+const LEGACY_GUEST_DRAFT_KEY = "xinqingProfileDraft:v1:guest";
 const ACCOUNT_CACHE_KEYS = [
   "xinqingMiniChatPendingTurn:v1",
   "xinqingMiniChatPendingTurn:v2",
@@ -45,6 +46,7 @@ const readRawAuth = () => {
 
 const removeRawAuthQuietly = () => {
   try {
+    deactivateGuest();
     wx.removeStorageSync(AUTH_KEY);
     authGeneration += 1;
   } catch (error) {}
@@ -150,7 +152,7 @@ const saveAuth = (auth) => {
   wx.setStorageSync(AUTH_KEY, { ...auth, pendingChatTurnId: null });
   authGeneration += 1;
   require("./guest-session").invalidateGuestSession();
-  try { wx.removeStorageSync(GUEST_KEY); } catch (error) {}
+  try { deactivateGuest(); } catch (error) {}
   const app = getApp();
   app.globalData.user = auth.user || null;
   app.globalData.token = auth.token || "";
@@ -172,9 +174,9 @@ const updateCachedUser = (expectedUserId, user, authority) => {
 
 const clearAuth = () => {
   ensureLegacyDraftSafeBeforeIdentityChange("none");
+  deactivateGuest();
   wx.removeStorageSync(AUTH_KEY);
   authGeneration += 1;
-  wx.removeStorageSync(GUEST_KEY);
   require("./guest-session").invalidateGuestSession();
   ACCOUNT_CACHE_KEYS.forEach((key) => wx.removeStorageSync(key));
   const app = getApp();
@@ -185,6 +187,8 @@ const clearAuth = () => {
 const clearCancelledAccount = (userId, authority) => {
   if (!userId) throw new Error("当前账号标识不可用");
   if (authority && !isCurrentIdentityAuthority(authority)) throw new Error("账号已切换，请重试");
+  const activeAuth = wx.getStorageSync(AUTH_KEY);
+  if (activeAuth?.user?.id === userId) deactivateGuest();
   wx.removeStorageSync(AUTH_KEY);
   authGeneration += 1;
   // Transfer only this successful local removal to its cleanup continuation.
@@ -207,29 +211,77 @@ const clearCancelledAccount = (userId, authority) => {
   app.globalData.token = "";
 };
 
-const enterGuest = () => {
-  if (isOwnerPreview()) throw new Error("此测试版仅限本人微信登录，暂不开放游客模式");
-  const rawBefore = readRawAuth();
-  const previousAuth = isUsableAuth(rawBefore) ? rawBefore : null;
-  ensureLegacyDraftSafeBeforeIdentityChange("guest");
-  wx.setStorageSync(GUEST_KEY, true);
-  if (previousAuth) {
-    try {
-      wx.removeStorageSync(AUTH_KEY);
-      if (getAuth()) throw new Error("账号状态暂时无法切换");
-    } catch (error) {
-      let rollbackError = null;
-      try { wx.setStorageSync(AUTH_KEY, previousAuth); } catch (restoreError) { rollbackError = restoreError; }
-      try { wx.removeStorageSync(GUEST_KEY); } catch (removeError) {
-        try { wx.setStorageSync(GUEST_KEY, false); } catch (deactivateError) { rollbackError = rollbackError || deactivateError; }
-      }
-      const app = getApp();
-      app.globalData.user = previousAuth.user;
-      app.globalData.token = previousAuth.token;
-      if (rollbackError) throw new Error("身份切换回滚失败");
-      throw error;
-    }
+const isEmptyGuestRecord = (value) => value === undefined || value === null || value === "";
+
+const normalizeGuestProfile = (profile, { legacy = false, draft = false } = {}) => {
+  if (!profile || Array.isArray(profile) || profile.confirmationPending || typeof profile.nickname !== "string") return null;
+  const nickname = draft ? profile.nickname : profile.nickname.trim();
+  if (draft ? Array.from(nickname).length > 12 : !nickname) return null;
+
+  const avatarIndex = Number.isInteger(profile.avatarIndex) ? profile.avatarIndex : 0;
+  const oldAsset = typeof profile.avatarPath === "string"
+    ? profile.avatarPath.match(/^\/assets\/generated-identity\/avatar-(0|[1-9][0-9]?)\.png$/u)
+    : null;
+  const illustrationId = oldAsset ? Number(oldAsset[1])
+    : (legacy && !profile.avatarPath ? avatarIndex : profile.illustrationId);
+  if (getGuestAvatarPath(illustrationId)) return { nickname, avatarIndex, illustrationId };
+
+  const root = wx.env?.USER_DATA_PATH;
+  const path = typeof profile.avatarPath === "string" ? profile.avatarPath : "";
+  const relative = root && path.startsWith(root + "/") ? path.slice(root.length + 1) : "";
+  const isManagedAvatar = relative && relative.split("/").every((part) =>
+    /^[a-z0-9_.-]+$/iu.test(part) && part !== "." && part !== "..");
+  return { nickname, avatarIndex, ...(isManagedAvatar ? { avatarPath: path } : {}) };
+};
+
+const readGuestState = (record = wx.getStorageSync(GUEST_KEY)) => {
+  // The split profile remains a fallback only for the old boolean marker.
+  if (typeof record === "boolean" || isEmptyGuestRecord(record)) {
+    const profile = wx.getStorageSync(GUEST_PROFILE_KEY);
+    return { active: record === true && !profile?.confirmationPending, profile: normalizeGuestProfile(profile) };
   }
+  if (typeof record?.active !== "boolean") return null;
+  if (record.version === 1) {
+    const profile = normalizeGuestProfile(record.profile, { legacy: true });
+    return profile ? { active: record.active, profile } : null;
+  }
+  if (record.version !== 2) return null;
+  const profile = normalizeGuestProfile(record.profile);
+  if (!profile && record.profile !== null) return null;
+  return { active: record.active, profile, draft: normalizeGuestProfile(record.draft, { draft: true }) };
+};
+
+const requireGuestState = () => {
+  const state = readGuestState();
+  if (!state) throw new Error("游客身份暂时无法读取，请重试。");
+  return state;
+};
+
+const writeGuestState = (record) => {
+  wx.setStorageSync(GUEST_KEY, record);
+  let stored;
+  try {
+    stored = wx.getStorageSync(GUEST_KEY);
+  } catch {
+    // A read failure cannot undo a successful synchronous write.
+    return;
+  }
+  if (JSON.stringify(stored) !== JSON.stringify(record)) {
+    throw new Error("游客身份暂时无法保存，请重试。");
+  }
+};
+
+const deactivateGuest = () => {
+  const record = wx.getStorageSync(GUEST_KEY);
+  if (record === true) {
+    wx.removeStorageSync(GUEST_KEY);
+    if (wx.getStorageSync(GUEST_KEY) === true) throw new Error("游客状态暂时无法切换，请重试。");
+  } else if ((record?.version === 1 || record?.version === 2) && record.active === true) {
+    writeGuestState({ ...record, active: false });
+  }
+};
+
+const finishGuestEntry = () => {
   authGeneration += 1;
   require("./guest-session").invalidateGuestSession();
   const app = getApp();
@@ -238,23 +290,79 @@ const enterGuest = () => {
   clearPendingChatRecords();
 };
 
-const setGuestProfile = (profile) => {
-  if (!profile || typeof profile.nickname !== "string" || !profile.nickname.trim()) {
-    throw new Error("游客昵称无效");
+const enterGuest = () => {
+  if (isOwnerPreview()) throw new Error("此测试版仅限本人微信登录，暂不开放游客模式");
+  const rawBefore = readRawAuth();
+  const previousAuth = isUsableAuth(rawBefore) ? rawBefore : null;
+  ensureLegacyDraftSafeBeforeIdentityChange("guest");
+  if (!previousAuth && wx.getStorageSync(AUTH_KEY)) throw new Error("登录状态暂时无法切换，请重试");
+  const previousGuest = wx.getStorageSync(GUEST_KEY);
+  const guest = requireGuestState();
+  const nextGuest = previousGuest?.version === 1 || previousGuest?.version === 2
+    ? { ...previousGuest, active: true }
+    : guest.profile ? { version: 2, ...guest, active: true } : true;
+  writeGuestState(nextGuest);
+  if (previousAuth) {
+    try {
+      wx.removeStorageSync(AUTH_KEY);
+      if (getAuth()) throw new Error("账号状态暂时无法切换");
+    } catch (error) {
+      let rollbackError = null;
+      try { wx.setStorageSync(AUTH_KEY, previousAuth); } catch (restoreError) { rollbackError = restoreError; }
+      try {
+        if (isEmptyGuestRecord(previousGuest)) wx.removeStorageSync(GUEST_KEY);
+        else writeGuestState(previousGuest);
+      } catch (restoreError) {
+        rollbackError = rollbackError || restoreError;
+        try { deactivateGuest(); } catch {}
+      }
+      const app = getApp();
+      app.globalData.user = previousAuth.user;
+      app.globalData.token = previousAuth.token;
+      if (rollbackError) throw new Error("身份切换回滚失败");
+      throw error;
+    }
   }
-  wx.setStorageSync(GUEST_PROFILE_KEY, {
-    nickname: profile.nickname.trim(),
-    avatarIndex: Number.isInteger(profile.avatarIndex) ? profile.avatarIndex : 0,
-    ...(getGuestAvatarPath(profile.illustrationId) ? { illustrationId: profile.illustrationId } : {})
-  });
+  finishGuestEntry();
 };
 
-const getGuestProfile = () => {
-  const profile = wx.getStorageSync(GUEST_PROFILE_KEY);
-  return profile && typeof profile.nickname === "string" ? profile : null;
+const setGuestProfile = (profile) => {
+  const normalized = normalizeGuestProfile(profile);
+  if (!normalized) throw new Error("游客昵称无效");
+  writeGuestState({ version: 2, ...requireGuestState(), profile: normalized });
 };
 
-const isGuest = () => !isOwnerPreview() && wx.getStorageSync(GUEST_KEY) === true;
+const getGuestProfile = () => isOwnerPreview() ? null : readGuestState()?.profile || null;
+
+const getGuestSetup = () => {
+  const state = requireGuestState();
+  const record = wx.getStorageSync(GUEST_KEY);
+  if (record?.version === 2) return state.draft || state.profile;
+  const oldDraft = wx.getStorageSync(LEGACY_GUEST_DRAFT_KEY);
+  return (oldDraft?.owner === "guest" && normalizeGuestProfile(oldDraft, { legacy: true, draft: true })) || state.profile;
+};
+
+const saveGuestDraft = (selection) => {
+  const draft = normalizeGuestProfile(selection, { draft: true });
+  if (!draft) throw new Error("游客草稿暂时无法保存，请重试。");
+  writeGuestState({ version: 2, ...requireGuestState(), draft });
+};
+
+const confirmGuestProfile = (profile) => {
+  if (isOwnerPreview() || getAuth()) throw new Error("登录状态已变化，请重新进入。");
+  const normalized = normalizeGuestProfile(profile);
+  if (!normalized || Array.from(normalized.nickname).length < 2 || Array.from(normalized.nickname).length > 12) {
+    throw new Error("昵称请填写 2–12 个字");
+  }
+  ensureLegacyDraftSafeBeforeIdentityChange("guest");
+  if (wx.getStorageSync(AUTH_KEY)) throw new Error("登录状态已变化，请重新进入。");
+  requireGuestState();
+  // The profile, activation and end of the draft are committed by one storage write.
+  writeGuestState({ version: 2, active: true, profile: normalized });
+  finishGuestEntry();
+};
+
+const isGuest = () => !isOwnerPreview() && !wx.getStorageSync(AUTH_KEY) && readGuestState()?.active === true;
 
 const isAuthenticated = () => {
   const auth = getAuth();
@@ -321,6 +429,9 @@ module.exports = {
   enterGuest,
   setGuestProfile,
   getGuestProfile,
+  getGuestSetup,
+  saveGuestDraft,
+  confirmGuestProfile,
   isGuest,
   isAuthenticated,
   getDataMode,

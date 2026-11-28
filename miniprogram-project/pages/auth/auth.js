@@ -14,8 +14,9 @@ const { authenticateWithWechat } = require("../../utils/wechat-login");
 const { authenticateWithWechatPhone, getWechatPhoneCode } = require("../../utils/wechat-phone-login");
 const {
   clearAuth,
-  enterGuest,
+  confirmGuestProfile,
   getAuth,
+  getGuestSetup,
   captureAuthAuthority,
   isCurrentAuthAuthority,
   isCurrentAuthFailure,
@@ -23,7 +24,7 @@ const {
   isCurrentIdentityAuthority,
   isGuest,
   saveAuth,
-  setGuestProfile,
+  saveGuestDraft,
   updateCachedUser
 } = require("../../utils/auth");
 const {
@@ -32,8 +33,9 @@ const {
   getLoginBackgroundTopColor
 } = require("../../utils/login-time-background");
 const { requireWechatPrivacyAuthorization, openWechatPrivacyContract } = require("../../utils/wechat-privacy");
-const { drawGuestIdentity } = require("../../utils/guest-identity");
+const { drawGuestIdentity, getGuestAvatarPath } = require("../../utils/guest-identity");
 const {
+  getAvatarStyle,
   getGeneratedIdentity,
   getRandomIdentity,
   getRandomProfileIdentity
@@ -89,9 +91,10 @@ Page({
     profileCanvasMounted: false,
     profileInitial: "慢",
     profileAvatarStyle: INITIAL_PROFILE_AVATAR_STYLE,
-    guestIllustrationId: null,
     guestNickname: "",
-    guestAvatarPath: ""
+    guestAvatarPath: "",
+    guestAvatarStyle: "",
+    guestInitial: "慢"
   },
 
   onLoad(options) {
@@ -488,27 +491,75 @@ Page({
     this.invalidateAttempts();
     this.setStage("guestWarn");
   },
-  showGuestIdentity() { this.randomizeGuest(); this.setStage("guestIdentity"); },
-  randomizeGuest() {
-    const identity = drawGuestIdentity(this.data.guestIllustrationId);
+  showGuestIdentity() {
+    if (this.data.stage !== "guestWarn" || isOwnerPreview() || this.data.busy) return;
+    const authority = captureIdentityAuthority();
+    if (!authority || authority.auth) {
+      wx.showToast({ title: "登录状态有变化，请返回后重试", icon: "none" });
+      return;
+    }
+    if (!isCurrentIdentityAuthority(this.guestAuthority)) this.guestSelection = null;
+    this.guestAuthority = authority;
+    this.setStage("guestIdentity");
+    try {
+      const selection = this.guestSelection || getGuestSetup();
+      if (selection) this.renderGuestSelection(selection);
+      else this.randomizeGuest();
+    } catch {
+      this.setData({ error: "游客身份暂时无法读取，请返回后重试。" });
+    }
+  },
+  hasCurrentGuestSetup() {
+    return this.data.stage === "guestIdentity" && !isOwnerPreview() && !this.data.busy &&
+      isCurrentIdentityAuthority(this.guestAuthority);
+  },
+  renderGuestSelection(selection) {
+    this.guestSelection = selection;
     this.setData({
-      guestIllustrationId: identity.id,
-      guestNickname: identity.nickname,
-      guestAvatarPath: identity.avatarPath,
+      guestNickname: selection.nickname,
+      guestAvatarPath: getGuestAvatarPath(selection.illustrationId) || selection.avatarPath || "",
+      guestAvatarStyle: getAvatarStyle(selection.avatarIndex),
+      guestInitial: Array.from(selection.nickname.trim())[0] || "慢",
       error: ""
     });
   },
+  rememberGuestSelection(selection) {
+    this.renderGuestSelection(selection);
+    try {
+      saveGuestDraft(selection);
+    } catch {
+      this.setData({ error: "刚才的选择暂时没保存到本机。可以继续确认。" });
+    }
+  },
+  randomizeGuest() {
+    if (!this.hasCurrentGuestSetup()) return;
+    const { id, nickname } = drawGuestIdentity(this.guestSelection?.illustrationId);
+    this.rememberGuestSelection({ nickname, illustrationId: id });
+  },
   inputGuestNickname(event) {
-    const guestNickname = String(event.detail.value || "");
-    this.setData({ guestNickname, error: "" });
+    if (!this.hasCurrentGuestSetup() || !this.guestSelection) return;
+    this.rememberGuestSelection({ ...this.guestSelection, nickname: String(event.detail.value || "") });
   },
   startGuest() {
-    if (isOwnerPreview()) return;
+    if (isOwnerPreview() || this.data.stage !== "guestIdentity") return;
+    if (!this.hasCurrentGuestSetup()) {
+      this.setData({ error: "登录状态已变化，请返回后重试。" });
+      return;
+    }
     const nickname = this.data.guestNickname.trim();
     const length = Array.from(nickname).length;
-    if (length < 2 || length > 12) { this.setData({ error: "昵称请填写 2–12 个字" }); return; }
-    setGuestProfile({ nickname, illustrationId: this.data.guestIllustrationId });
-    enterGuest();
+    if (!this.guestSelection || length < 2 || length > 12) {
+      this.setData({ error: "昵称请填写 2–12 个字" });
+      return;
+    }
+    try {
+      confirmGuestProfile({ ...this.guestSelection, nickname });
+    } catch {
+      this.setData({ error: "这次没能保存。你选的头像和昵称还在，可以再试一次。" });
+      return;
+    }
+    this.guestSelection = null;
+    this.guestAuthority = null;
     wx.redirectTo({ url: "/pages/me/me" });
   },
   backToGuestWarning() { this.setStage("guestWarn"); },

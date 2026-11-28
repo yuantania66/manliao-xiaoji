@@ -123,7 +123,7 @@ Page({
       originalProfileNickname: preserveProfileDraft ? this.data.originalProfileNickname : (auth?.user?.nickname || ""),
       avatarLocalPath: preserveProfileDraft ? this.data.avatarLocalPath : "",
       avatarPreview: preserveProfileDraft ? this.data.avatarPreview : getCachedProfileAvatar(auth?.user?.avatarUrl || ""),
-      guestAvatarPath: getGuestAvatarPath(guestProfile?.illustrationId),
+      guestAvatarPath: getGuestAvatarPath(guestProfile?.illustrationId) || guestProfile?.avatarPath || "",
       guestInitial: visibleNickname.slice(0, 1) || "慢",
       guestAvatarStyle: auth ? generatedIdentity.avatarStyle : getAvatarStyle(guestProfile?.avatarIndex),
       isSavingProfile: userChanged ? false : this.data.isSavingProfile,
