@@ -1,8 +1,10 @@
 const { returnToPage } = require("../../utils/navigation");
 const { readChatMessages, dateKey } = require("../../utils/local-data");
 const { getSafeLayout } = require("../../utils/layout");
-const { getDataMode } = require("../../utils/auth");
+const { captureIdentityAuthority, isCurrentIdentityAuthority, isCurrentAuthFailure } = require("../../utils/auth");
 const { getCalendar } = require("../../api/calendar");
+
+const SIGN_IN_TEXT = "请先登录，或在首页选择游客模式。";
 
 const weeks = ["一", "二", "三", "四", "五", "六", "日"];
 
@@ -18,6 +20,7 @@ Page({
     month: 0,
     monthTitle: "",
     cells: [],
+    calendarGeneration: 0,
     statusText: ""
   },
 
@@ -26,22 +29,45 @@ Page({
   },
 
   onShow() {
+    this.calendarVisible = true;
     this.updateSafeLayout();
     const now = new Date();
-    const year = now.getFullYear();
-    const month = now.getMonth();
-    this.setData({ year, month });
-    this.loadCalendar(year, month);
+    this.loadCalendar(now.getFullYear(), now.getMonth());
+  },
+
+  onHide() {
+    this.calendarVisible = false;
+    this.setData({ cells: [], statusText: "" });
+  },
+
+  onUnload() {
+    this.calendarVisible = false;
+    this.calendarIdentity = null;
+  },
+
+  syncCalendarSession() {
+    if (isCurrentIdentityAuthority(this.calendarIdentity)) return true;
+    this.calendarIdentity = captureIdentityAuthority();
+    this.calendarGeneration = (this.calendarGeneration || 0) + 1;
+    this.buildCalendar(this.data.year, this.data.month, new Map());
+    this.setData({ statusText: this.calendarIdentity?.auth || this.calendarIdentity?.guest ? "" : SIGN_IN_TEXT });
+    return false;
   },
 
   loadCalendar(year, month) {
+    if (!this.calendarVisible) return;
     const monthValue = `${year}-${pad(month + 1)}`;
-    const dataMode = getDataMode();
-    this.setData({ statusText: "" });
+    const generation = (this.calendarGeneration || 0) + 1;
+    this.calendarGeneration = generation;
+    this.calendarIdentity = captureIdentityAuthority();
+    const { auth: authority, guest } = this.calendarIdentity || {};
+    this.setData({ year, month, calendarGeneration: generation, statusText: "" });
+    this.buildCalendar(year, month, new Map());
 
-    if (dataMode === "authenticated") {
+    if (authority) {
       getCalendar(monthValue)
         .then((data) => {
+          if (!this.calendarVisible || !this.syncCalendarSession() || generation !== this.calendarGeneration) return;
           const activeDates = new Map(
             (data.days || [])
               .filter((day) => day.chatMessageCount > 0)
@@ -50,38 +76,42 @@ Page({
           this.buildCalendar(year, month, activeDates);
         })
         .catch((error) => {
+          if (!this.calendarVisible) return;
+          const isLatest = generation === this.calendarGeneration;
+          const isSameSession = this.syncCalendarSession();
+          if (!isLatest || (!isSameSession && !isCurrentAuthFailure(authority, error))) return;
           const message = error.message || "聊天日历加载失败，请稍后再试";
-          this.buildCalendar(year, month, new Map());
           this.setData({ statusText: message });
           wx.showToast({ title: message, icon: "none" });
         });
       return;
     }
 
-    if (dataMode === "guest") {
+    if (guest) {
       this.buildLocalCalendar(year, month);
       this.setData({ statusText: "游客模式，本地聊天日历不会同步。" });
       return;
     }
 
-    this.buildCalendar(year, month, new Map());
-    this.setData({ statusText: "请先登录，或在首页选择游客模式。" });
+    this.setData({ statusText: SIGN_IN_TEXT });
   },
 
   prevMonth() {
     const current = new Date(this.data.year, this.data.month - 1, 1);
-    const year = current.getFullYear();
-    const month = current.getMonth();
-    this.setData({ year, month });
-    this.loadCalendar(year, month);
+    this.loadCalendar(current.getFullYear(), current.getMonth());
   },
 
   nextMonth() {
     const current = new Date(this.data.year, this.data.month + 1, 1);
-    const year = current.getFullYear();
-    const month = current.getMonth();
-    this.setData({ year, month });
-    this.loadCalendar(year, month);
+    this.loadCalendar(current.getFullYear(), current.getMonth());
+  },
+
+  openDate(event) {
+    const { date, generation } = event.currentTarget.dataset;
+    if (!this.calendarVisible || !this.syncCalendarSession() || Number(generation) !== this.calendarGeneration) return;
+    const day = this.data.cells.find((item) => item.active && item.date === date);
+    if (!day) return;
+    wx.navigateTo({ url: `/pages/chat/chat?date=${encodeURIComponent(day.date)}&sessionId=${encodeURIComponent(day.sessionId)}` });
   },
 
   buildLocalCalendar(year, month) {

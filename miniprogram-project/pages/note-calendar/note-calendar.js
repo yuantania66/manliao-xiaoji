@@ -1,7 +1,9 @@
 const { readNotes } = require("../../utils/local-data");
 const { getSafeLayout } = require("../../utils/layout");
-const { getDataMode } = require("../../utils/auth");
+const { captureIdentityAuthority, isCurrentIdentityAuthority, isCurrentAuthFailure } = require("../../utils/auth");
 const { getCalendar } = require("../../api/calendar");
+
+const SIGN_IN_TEXT = "请先登录，或在首页选择游客模式。";
 
 const weeks = ["一", "二", "三", "四", "五", "六", "日"];
 const pad = (value) => String(value).padStart(2, "0");
@@ -25,21 +27,48 @@ Page({
     weeks,
     monthTitle: "",
     cells: [],
+    calendarGeneration: 0,
     statusText: ""
   },
 
   onShow() {
+    this.calendarVisible = true;
     this.updateSafeLayout();
     const now = new Date();
-    const year = now.getFullYear();
-    const month = now.getMonth();
-    const monthValue = `${year}-${pad(month + 1)}`;
-    const dataMode = getDataMode();
-    this.setData({ statusText: "" });
+    this.loadCalendar(now.getFullYear(), now.getMonth());
+  },
 
-    if (dataMode === "authenticated") {
+  onHide() {
+    this.calendarVisible = false;
+    this.setData({ cells: [], statusText: "" });
+  },
+
+  onUnload() {
+    this.calendarVisible = false;
+    this.calendarIdentity = null;
+  },
+
+  syncCalendarSession() {
+    if (isCurrentIdentityAuthority(this.calendarIdentity)) return true;
+    this.calendarIdentity = captureIdentityAuthority();
+    this.calendarGeneration = (this.calendarGeneration || 0) + 1;
+    this.setData({ cells: [], statusText: this.calendarIdentity?.auth || this.calendarIdentity?.guest ? "" : SIGN_IN_TEXT });
+    return false;
+  },
+
+  loadCalendar(year, month) {
+    const monthValue = `${year}-${pad(month + 1)}`;
+    const generation = (this.calendarGeneration || 0) + 1;
+    this.calendarGeneration = generation;
+    this.calendarIdentity = captureIdentityAuthority();
+    const { auth: authority, guest } = this.calendarIdentity || {};
+    this.setData({ calendarGeneration: generation, statusText: "" });
+    this.buildCalendar(year, month, new Map());
+
+    if (authority) {
       getCalendar(monthValue)
         .then((data) => {
+          if (!this.calendarVisible || !this.syncCalendarSession() || generation !== this.calendarGeneration) return;
           const noteDays = new Map((data.days || []).filter((day) => day.noteCount > 0).map((day) => {
             // The server orders moods by createdAt ascending, as the Web calendar expects.
             const moods = (day.moods || []).filter(hasMood);
@@ -48,22 +77,32 @@ Page({
           this.buildCalendar(year, month, noteDays);
         })
         .catch((error) => {
+          if (!this.calendarVisible) return;
+          const isLatest = generation === this.calendarGeneration;
+          const isSameSession = this.syncCalendarSession();
+          if (!isLatest || (!isSameSession && !isCurrentAuthFailure(authority, error))) return;
           const message = error.message || "心情日历加载失败，请稍后再试";
-          this.buildCalendar(year, month, new Map());
           this.setData({ statusText: message });
           wx.showToast({ title: message, icon: "none" });
         });
       return;
     }
 
-    if (dataMode === "guest") {
+    if (guest) {
       this.buildLocalCalendar(year, month);
       this.setData({ statusText: "游客模式，本地小记日历不会同步。" });
       return;
     }
 
-    this.buildCalendar(year, month, new Map());
-    this.setData({ statusText: "请先登录，或在首页选择游客模式。" });
+    this.setData({ statusText: SIGN_IN_TEXT });
+  },
+
+  openDate(event) {
+    const { date, generation } = event.currentTarget.dataset;
+    if (!this.calendarVisible || !this.syncCalendarSession() || Number(generation) !== this.calendarGeneration) return;
+    const day = this.data.cells.find((item) => item.active && item.date === date);
+    if (!day) return;
+    wx.navigateTo({ url: `/pages/note-history/note-history?date=${encodeURIComponent(day.date)}` });
   },
 
   buildLocalCalendar(year, month) {

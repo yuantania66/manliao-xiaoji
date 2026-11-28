@@ -634,4 +634,379 @@ assert.match(chatWxml, /wx:if="\{\{replyStatusText\}\}"/);
 assert.match(chatWxml, /<view class="message-bubble">\s*<view wx:if="\{\{item\.showRecoveryApology && item\.text\}\}">对不起，刚才回晚了。<\/view>\s*<text wx:for="\{\{item\.parts\}\}"/);
 assert.match(chatWxml, /item\.role === 'system' && !item\.supportFromAssistant \? 'message-system' : 'message-ai'/);
 
-console.log("Miniapp chat release checks passed.");
+// Exercise the real page handlers and HTTP adapter. Native replies are delivered
+// in an explicit order, so no clock or network timing is needed for these races.
+const mountPage = (name) => {
+  const source = require.resolve(`../miniprogram-project/pages/${name}/${name}.js`);
+  delete require.cache[source];
+  require(source);
+  return {
+    ...definition,
+    data: structuredClone(definition.data),
+    setData(patch, callback) {
+      Object.assign(this.data, patch);
+      callback?.();
+    }
+  };
+};
+const pageRequests = [];
+const pageToasts = [];
+const pageNavigations = [];
+const respond = (request, data) => request.success({ statusCode: 200, data: { ok: true, data } });
+const fail = (request, statusCode = 503) => request.success({ statusCode, data: {} });
+const searchPath = "/api/chat/search";
+const calendarPath = "/api/calendar";
+const feedbackPath = "/api/feedback";
+const nextRequest = (path) => {
+  const request = pageRequests.shift();
+  assert.ok(request, `Expected request for ${path}`);
+  assert.equal(new URL(request.url).pathname, path);
+  return request;
+};
+const signIn = (id, token = `token-${id}`) => auth.saveAuth({
+  token,
+  user: { id },
+  expiresAt: "2999-01-01T00:00:00.000Z"
+});
+const input = (page, value) => page.onInput({ detail: { value } });
+const tap = (page, handler, dataset) => page[handler]({ currentTarget: { dataset } });
+const searchHit = (id, sessionId = `session-${id}`) => ({
+  items: [{ id, sessionId, content: id, createdAt: "2026-08-27T00:00:00.000Z" }]
+});
+const dateIn = (request) => `${new URL(request.url).searchParams.get("month")}-02`;
+const calendarHit = (date, sessionId) => ({ days: [{ date, chatMessageCount: 1, chatSessionIds: [sessionId] }] });
+const activeDates = (page) => page.data.cells.filter(({ active }) => active).map(({ date, sessionId }) => [date, sessionId]);
+const mountSearch = () => {
+  const search = mountPage("chat-search");
+  search.onLoad();
+  search.onShow?.();
+  return search;
+};
+const mountCalendar = () => {
+  const calendar = mountPage("chat-calendar");
+  calendar.onShow();
+  return calendar;
+};
+const oldPageMethods = { request: wx.request, navigateTo: wx.navigateTo, redirectTo: wx.redirectTo, showToast: wx.showToast };
+const raceFailures = [];
+const scenario = async (name, check) => {
+  signIn("race-a");
+  pageRequests.length = 0;
+  pageToasts.length = 0;
+  pageNavigations.length = 0;
+  try {
+    await check();
+  } catch (error) {
+    raceFailures.push(new Error(name, { cause: error }));
+  }
+};
+wx.request = (request) => {
+  if (request.method === "DELETE" && request.url.endsWith("/api/chat/guest/session")) {
+    respond(request, {});
+  } else {
+    pageRequests.push(request);
+  }
+};
+wx.getAccountInfoSync = () => ({ miniProgram: { envVersion: "release" } });
+wx.showToast = (options) => pageToasts.push(options.title);
+wx.navigateTo = (options) => pageNavigations.push(options.url);
+wx.redirectTo = (options) => pageNavigations.push(options.url);
+
+try {
+  await scenario("C05 search keeps the newest request after changing a query and changing it back", async () => {
+    const search = mountSearch();
+    input(search, "第一词");
+    const first = nextRequest(searchPath);
+    input(search, "第二词");
+    const second = nextRequest(searchPath);
+    input(search, "第一词");
+    const newest = nextRequest(searchPath);
+    respond(newest, searchHit("newest"));
+    await tick();
+    respond(first, searchHit("stale"));
+    fail(second);
+    await tick();
+    assert.equal(search.data.query, "第一词");
+    assert.deepEqual(search.data.results.map(({ id }) => id), ["newest"]);
+    assert.deepEqual(pageToasts, []);
+
+    input(search, "清空前");
+    const beforeClear = nextRequest(searchPath);
+    input(search, "");
+    respond(beforeClear, searchHit("cleared"));
+    await tick();
+    assert.equal(search.data.query, "");
+    assert.deepEqual(search.data.results, []);
+  });
+
+  await scenario("C05 search binds results and taps to the rendered identity and query", async () => {
+    const search = mountSearch();
+    input(search, "同一条");
+    respond(nextRequest(searchPath), searchHit("same-id", "session-a"));
+    await tick();
+    const oldTap = { id: "same-id", sessionId: "session-a", generation: search.data.resultGeneration };
+    input(search, "还在等待");
+    const waiting = nextRequest(searchPath);
+    tap(search, "openResult", oldTap);
+    assert.deepEqual(pageNavigations, [], "Starting another query invalidates the previous result link");
+    signIn("race-b");
+    search.onShow?.();
+    input(search, "同一条");
+    respond(nextRequest(searchPath), searchHit("same-id", "session-b"));
+    await tick();
+    const currentTap = { id: "same-id", sessionId: "session-b", generation: search.data.resultGeneration };
+    fail(waiting, 401);
+    await tick();
+    assert.equal(auth.getAuth()?.user.id, "race-b");
+    assert.equal(search.data.results[0].sessionId, "session-b");
+    assert.deepEqual(pageToasts, []);
+    tap(search, "openResult", oldTap);
+    assert.deepEqual(pageNavigations, []);
+    tap(search, "openResult", currentTap);
+    assert.match(pageNavigations.at(-1), /sessionId=session-b.*messageId=same-id/u);
+
+    input(search, "令牌更新");
+    const beforeRefresh = nextRequest(searchPath);
+    signIn("race-b", "renewed");
+    respond(beforeRefresh, searchHit("expired-session"));
+    await tick();
+    assert.equal(search.data.results.some(({ id }) => id === "expired-session"), false);
+  });
+
+  await scenario("C05 calendar keeps the latest month after returning to the same date range", async () => {
+    const calendar = mountCalendar();
+    const old = nextRequest(calendarPath);
+    calendar.nextMonth();
+    const middle = nextRequest(calendarPath);
+    calendar.prevMonth();
+    const recent = nextRequest(calendarPath);
+    const selected = dateIn(recent);
+    respond(recent, calendarHit(selected, "newest"));
+    await tick();
+    respond(old, calendarHit(selected, "stale"));
+    fail(middle);
+    await tick();
+    assert.deepEqual(activeDates(calendar), [[selected, "newest"]]);
+    assert.deepEqual(pageToasts, []);
+    const [year, month] = selected.split("-");
+    assert.equal(calendar.data.monthTitle, `${year} 年 ${Number(month)} 月`);
+  });
+
+  await scenario("C05 calendar refuses an old tap and a late reply across login changes", async () => {
+    const calendar = mountCalendar();
+    const initial = nextRequest(calendarPath);
+    const date = dateIn(initial);
+    respond(initial, calendarHit(date, "session-a"));
+    await tick();
+    const oldTap = { date, sessionId: "session-a", generation: calendar.data.calendarGeneration };
+    calendar.nextMonth();
+    const waiting = nextRequest(calendarPath);
+    calendar.openDate?.({ currentTarget: { dataset: oldTap } });
+    assert.deepEqual(pageNavigations, []);
+    signIn("race-b");
+    calendar.onShow();
+    respond(nextRequest(calendarPath), calendarHit(date, "session-b"));
+    await tick();
+    respond(waiting, calendarHit(dateIn(waiting), "late-session-a"));
+    await tick();
+    assert.deepEqual(activeDates(calendar), [[date, "session-b"]]);
+    tap(calendar, "openDate", oldTap);
+    assert.deepEqual(pageNavigations, []);
+    tap(calendar, "openDate", { date, generation: calendar.data.calendarGeneration });
+    assert.match(pageNavigations.at(-1), /date=.*&sessionId=session-b/u);
+
+    calendar.nextMonth();
+    const beforeRefresh = nextRequest(calendarPath);
+    signIn("race-b", "renewed");
+    respond(beforeRefresh, calendarHit(dateIn(beforeRefresh), "expired-session"));
+    await tick();
+    assert.deepEqual(activeDates(calendar), []);
+  });
+
+  await scenario("N05 note calendar keeps newer mood data and rejects old date clicks", async () => {
+    const calendar = mountPage("note-calendar");
+    calendar.onShow();
+    const initial = nextRequest(calendarPath);
+    const date = dateIn(initial);
+    const notesForDay = (name, icon) => ({ days: [{ date, noteCount: 1, moods: [{ name, icon }] }] });
+    const mood = () => calendar.data.cells.find((cell) => cell.date === date)?.moodLabel;
+    respond(initial, notesForDay("晴朗", "sunny"));
+    await tick();
+    assert.equal(mood(), "晴朗");
+    const oldTap = { date, generation: calendar.data.calendarGeneration };
+
+    calendar.onShow();
+    const older = nextRequest(calendarPath);
+    calendar.onShow();
+    const latest = nextRequest(calendarPath);
+    respond(latest, notesForDay("小雨", "rain"));
+    await tick();
+    respond(older, notesForDay("晴朗", "sunny"));
+    await tick();
+    assert.equal(mood(), "小雨");
+
+    calendar.onShow();
+    const waiting = nextRequest(calendarPath);
+    signIn("race-b");
+    calendar.onShow();
+    respond(nextRequest(calendarPath), notesForDay("多云", "cloudy"));
+    await tick();
+    fail(waiting, 401);
+    await tick();
+    assert.equal(auth.getAuth()?.user.id, "race-b");
+    assert.equal(mood(), "多云");
+    assert.deepEqual(pageToasts, []);
+    tap(calendar, "openDate", oldTap);
+    assert.deepEqual(pageNavigations, []);
+    tap(calendar, "openDate", { date, generation: calendar.data.calendarGeneration });
+    assert.equal(pageNavigations.at(-1), `/pages/note-history/note-history?date=${date}`);
+  });
+
+  for (const leave of ["onHide", "onUnload"]) {
+    await scenario(`C05 ${leave} discards replies for both pages`, async () => {
+      const search = mountSearch();
+      input(search, "离页前");
+      const searchRequest = nextRequest(searchPath);
+      const calendar = mountCalendar();
+      const calendarRequest = nextRequest(calendarPath);
+      const noteCalendar = mountPage("note-calendar");
+      noteCalendar.onShow();
+      const noteRequest = nextRequest(calendarPath);
+      search[leave]?.();
+      calendar[leave]?.();
+      noteCalendar[leave]?.();
+      const searchState = structuredClone(search.data);
+      const calendarState = structuredClone(calendar.data);
+      const noteState = structuredClone(noteCalendar.data);
+      respond(searchRequest, searchHit("late-hidden"));
+      fail(calendarRequest);
+      fail(noteRequest);
+      await tick();
+      assert.deepEqual(search.data, searchState);
+      assert.deepEqual(calendar.data, calendarState);
+      assert.deepEqual(noteCalendar.data, noteState);
+      assert.deepEqual(pageToasts, []);
+    });
+  }
+
+  await scenario("C05 the current 401 ends the login and explains why", async () => {
+    const search = mountSearch();
+    input(search, "过期");
+    fail(nextRequest(searchPath), 401);
+    await tick();
+    assert.equal(auth.getAuth(), null);
+    assert.match(search.data.statusText, /登录状态已过期|请先登录/u);
+    assert.deepEqual(search.data.results, []);
+
+    signIn("calendar-expired");
+    const calendar = mountCalendar();
+    fail(nextRequest(calendarPath), 401);
+    await tick();
+    assert.equal(auth.getAuth(), null);
+    assert.match(calendar.data.statusText, /登录状态已过期|请先登录/u);
+    assert.deepEqual(activeDates(calendar), []);
+  });
+
+  await scenario("C05 guest search and calendar keep local history and navigation", async () => {
+    auth.enterGuest();
+    const now = new Date();
+    storedMessages = [{ id: "guest-hit", role: "user", text: "已保存的游客记录", createdAt: now.toISOString() }];
+    const search = mountSearch();
+    input(search, "游客记录");
+    assert.deepEqual(search.data.results.map(({ id }) => id), ["guest-hit"]);
+    tap(search, "openResult", { id: "guest-hit", generation: search.data.resultGeneration });
+    assert.match(pageNavigations.at(-1), /messageId=guest-hit/u);
+    const calendar = mountCalendar();
+    const date = localData.dateKey(now);
+    assert.deepEqual(activeDates(calendar), [[date, ""]]);
+    tap(calendar, "openDate", { date, generation: calendar.data.calendarGeneration });
+    assert.match(pageNavigations.at(-1), new RegExp(`date=${date}`));
+    localData.writeNotes([{ id: "guest-note", dateKey: date, createdAt: now.toISOString(), mood: { name: "晴朗", icon: "sunny" } }]);
+    const noteCalendar = mountPage("note-calendar");
+    noteCalendar.onShow();
+    assert.equal(noteCalendar.data.cells.find((cell) => cell.date === date)?.moodLabel, "晴朗");
+    tap(noteCalendar, "openDate", { date, generation: noteCalendar.data.calendarGeneration });
+    assert.equal(pageNavigations.at(-1), `/pages/note-history/note-history?date=${date}`);
+    assert.deepEqual(pageRequests, [], "Guest history stays on the device");
+  });
+
+  for (const edit of ["new text", "same text retyped", "type only"]) {
+    await scenario(`M04 feedback keeps the draft after ${edit}`, async () => {
+      const feedback = mountPage("feedback");
+      const submitted = "已提交的意见";
+      input(feedback, submitted);
+      feedback.submit();
+      feedback.submit();
+      const first = nextRequest(feedbackPath);
+      assert.equal(first.data.content, submitted);
+      assert.equal(first.data.type, "使用问题");
+      assert.equal(pageRequests.length, 0);
+      if (edit === "type only") {
+        tap(feedback, "chooseType", { type: "其他" });
+      } else {
+        input(feedback, "等待期间编辑");
+        if (edit === "same text retyped") input(feedback, submitted);
+      }
+      const draft = feedback.data.content;
+      respond(first, {});
+      await tick();
+      assert.equal(feedback.data.content, draft);
+      assert.equal(feedback.data.contentLength, draft.length);
+      assert.equal(feedback.data.isSubmitting, false);
+      assert.equal(feedback.data.type, edit === "type only" ? "其他" : "使用问题");
+      assert.equal(pageRequests.length, 0, "Completing the old request must not publish the draft");
+    });
+  }
+
+  await scenario("M04 a failed submission retains the draft and an unchanged retry clears it", async () => {
+    const feedback = mountPage("feedback");
+    input(feedback, "  ");
+    feedback.submit();
+    assert.deepEqual(pageRequests, []);
+    input(feedback, "重试的意见");
+    feedback.submit();
+    nextRequest(feedbackPath).fail({ errMsg: "request:fail timeout" });
+    await tick();
+    assert.equal(feedback.data.content, "重试的意见");
+    assert.equal(feedback.data.isSubmitting, false);
+    assert.match(feedback.data.statusText, /网络|失败/u);
+    feedback.submit();
+    respond(nextRequest(feedbackPath), {});
+    await tick();
+    assert.equal(feedback.data.content, "");
+    assert.equal(feedback.data.contentLength, 0);
+    assert.equal(feedback.data.isSubmitting, false);
+    assert.match(feedback.data.statusText, /已保存/u);
+  });
+
+  await scenario("M04 feedback that settles after unload cannot change the page or show a toast", async () => {
+    const feedback = mountPage("feedback");
+    input(feedback, "已提交的意见");
+    feedback.submit();
+    const request = nextRequest(feedbackPath);
+    feedback.onUnload?.();
+    const unloadedState = structuredClone(feedback.data);
+    respond(request, {});
+    await tick();
+    assert.deepEqual(feedback.data, unloadedState);
+    assert.deepEqual(pageToasts, []);
+  });
+
+  await scenario("the active links send the result or calendar generation to the page handler", () => {
+    for (const [name, binding, handler] of [
+      ["chat-search", "resultGeneration", "openResult"],
+      ["chat-calendar", "calendarGeneration", "openDate"],
+      ["note-calendar", "calendarGeneration", "openDate"]
+    ]) {
+      const markup = readFileSync(`miniprogram-project/pages/${name}/${name}.wxml`, "utf8");
+      assert.ok(markup.split("\n").some((line) =>
+        line.includes(`data-generation="{{${binding}}}"`) && line.includes(`bindtap="${handler}"`)), name);
+    }
+  });
+} finally {
+  Object.assign(wx, oldPageMethods);
+  wx.getAccountInfoSync = originalAccountInfo;
+}
+if (raceFailures.length) throw new AggregateError(raceFailures, "Miniapp delayed response checks failed.");
+
+console.log("Miniapp chat and feedback release checks passed.");

@@ -1,8 +1,10 @@
 const { returnToPage } = require("../../utils/navigation");
 const { readChatMessages } = require("../../utils/local-data");
 const { getSafeLayout } = require("../../utils/layout");
-const { getDataMode } = require("../../utils/auth");
+const { captureIdentityAuthority, isCurrentIdentityAuthority, isCurrentAuthFailure } = require("../../utils/auth");
 const { searchMessages } = require("../../api/chat");
+
+const SIGN_IN_TEXT = "请先登录，或在首页选择游客模式。";
 
 const formatTime = (value) => {
   const date = new Date(value);
@@ -16,6 +18,7 @@ Page({
     closeRight: 132,
     query: "",
     results: [],
+    resultGeneration: 0,
     showEmpty: false,
     statusText: ""
   },
@@ -28,6 +31,25 @@ Page({
     this.updateSafeLayout();
   },
 
+  onShow() {
+    this.searchVisible = true;
+    const query = this.hiddenQuery;
+    this.hiddenQuery = "";
+    if (this.syncSearchSession() && query) this.search(query);
+  },
+
+  onHide() {
+    this.searchVisible = false;
+    this.hiddenQuery = this.data.query;
+    this.resetSearch();
+  },
+
+  onUnload() {
+    this.searchVisible = false;
+    this.hiddenQuery = "";
+    this.searchIdentity = null;
+  },
+
   updateSafeLayout() {
     const layout = getSafeLayout();
     this.setData({
@@ -38,43 +60,55 @@ Page({
   },
 
   onInput(event) {
-    const query = event.detail.value.trim();
-    const dataMode = getDataMode();
-    if (!query) {
-      this.setData({ query, results: [], showEmpty: false, statusText: "" });
-      return;
-    }
+    if (!this.searchVisible || !this.syncSearchSession()) return;
+    this.search(event.detail.value.trim());
+  },
 
-    if (dataMode === "authenticated") {
+  resetSearch(statusText = "") {
+    this.searchGeneration = (this.searchGeneration || 0) + 1;
+    this.setData({ query: "", results: [], showEmpty: false, statusText });
+  },
+
+  syncSearchSession() {
+    if (isCurrentIdentityAuthority(this.searchIdentity)) return true;
+    this.searchIdentity = captureIdentityAuthority();
+    this.resetSearch(this.searchIdentity?.auth || this.searchIdentity?.guest ? "" : SIGN_IN_TEXT);
+    return false;
+  },
+
+  search(query) {
+    const generation = (this.searchGeneration || 0) + 1;
+    this.searchGeneration = generation;
+    const { auth: authority, guest } = this.searchIdentity || {};
+    this.setData({ query, results: [], resultGeneration: generation, showEmpty: false,
+      statusText: query && !authority && !guest ? SIGN_IN_TEXT : "" });
+    if (!query) return;
+
+    if (authority) {
       searchMessages(query)
         .then((data) => {
+          if (!this.searchVisible || !this.syncSearchSession() || generation !== this.searchGeneration) return;
           const results = (data.items || []).map((message) => ({
             id: message.id,
             sessionId: message.sessionId || "",
             text: message.content,
             timeLabel: formatTime(message.createdAt)
           }));
-          this.setData({ query, results, showEmpty: results.length === 0, statusText: "" });
+          this.setData({ results, showEmpty: results.length === 0, statusText: "" });
         })
         .catch((error) => {
+          if (!this.searchVisible) return;
+          const isLatest = generation === this.searchGeneration;
+          const isSameSession = this.syncSearchSession();
+          if (!isLatest || (!isSameSession && !isCurrentAuthFailure(authority, error))) return;
           const message = error.message || "搜索失败，请稍后再试";
-          this.setData({ query, results: [], showEmpty: false, statusText: message });
+          this.setData({ results: [], showEmpty: false, statusText: message });
           wx.showToast({ title: message, icon: "none" });
         });
       return;
     }
 
-    if (dataMode === "guest") {
-      this.searchLocal(query);
-      return;
-    }
-
-    this.setData({
-      query,
-      results: [],
-      showEmpty: false,
-      statusText: "请先登录，或在首页选择游客模式。"
-    });
+    if (guest) this.searchLocal(query);
   },
 
   searchLocal(query) {
@@ -92,7 +126,12 @@ Page({
   },
 
   openResult(event) {
-    const { id, sessionId } = event.currentTarget.dataset;
+    const { id, generation } = event.currentTarget.dataset;
+    const isCurrent = () => this.searchVisible && this.syncSearchSession() && Number(generation) === this.searchGeneration;
+    if (!isCurrent()) return;
+    const result = this.data.results.find((item) => item.id === id);
+    if (!result) return;
+    const { sessionId } = result;
     const params = [
       sessionId ? `sessionId=${encodeURIComponent(sessionId)}` : "",
       id ? `messageId=${encodeURIComponent(id)}` : "",
@@ -102,7 +141,7 @@ Page({
     wx.navigateTo({
       url,
       fail: () => {
-        wx.redirectTo({ url });
+        if (isCurrent()) wx.redirectTo({ url });
       }
     });
   }

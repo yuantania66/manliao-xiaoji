@@ -14,10 +14,10 @@
     <view class="week-line"></view>
     <view class="days">
       <view wx:for="{{cells}}" wx:key="key" class="day-cell">
-        <navigator wx:if="{{item.active}}" url="/pages/chat/chat?date={{item.date}}&sessionId={{item.sessionId}}" class="active-day" hover-class="none">
+        <view wx:if="{{item.active}}" role="button" data-date="{{item.date}}" data-generation="{{calendarGeneration}}" bindtap="openDate" class="active-day" hover-class="none">
           <image class="heart" src="/assets/hand-heart.svg" mode="aspectFit" />
           <text class="heart-day">{{item.day}}</text>
-        </navigator>
+        </view>
         <text wx:elif="{{item.day}}" class="normal-day">{{item.day}}</text>
       </view>
     </view>
