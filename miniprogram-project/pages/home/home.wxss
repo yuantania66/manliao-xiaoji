@@ -28,6 +28,7 @@
 
 .leaf {
   position: absolute;
+  pointer-events: none;
   right: 38rpx;
   top: 410rpx;
   width: 250rpx;

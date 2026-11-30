@@ -1,8 +1,8 @@
 .calendar-page {
   position: relative;
   min-height: 100vh;
-  padding: 0;
-  overflow: hidden;
+  padding: 116rpx 14rpx 36rpx 44rpx;
+  padding-bottom: calc(36rpx + env(safe-area-inset-bottom));
 }
 
 .close {
@@ -16,54 +16,31 @@
   z-index: 10;
 }
 
-.calendar-page .eyebrow {
-  position: absolute;
-  left: 44rpx;
-  top: 116rpx;
-  width: 600rpx;
-  height: 36rpx;
-  font-size: 24rpx;
-  line-height: 36rpx;
-}
-
 .calendar-page .title {
-  position: absolute;
-  left: 44rpx;
-  top: 176rpx;
-  width: 600rpx;
-  height: 76rpx;
+  margin-top: 24rpx;
   font-size: 56rpx;
   font-weight: 600;
   line-height: 76rpx;
 }
 
 .intro {
-  position: absolute;
-  left: 44rpx;
-  top: 272rpx;
-  width: 680rpx;
-  height: 44rpx;
-  margin-top: 0;
+  margin-top: 20rpx;
   font-size: 26rpx;
   line-height: 44rpx;
 }
 
 .calendar {
-  position: absolute;
-  left: 44rpx;
-  top: 420rpx;
-  width: 692rpx;
-  height: 940rpx;
-  margin-top: 0;
-  padding: 0;
+  position: relative;
+  margin-top: 104rpx;
+  padding: 54rpx 40rpx 24rpx;
   border-radius: 40rpx;
 }
 
+.calendar-status + .calendar {
+  margin-top: 42rpx;
+}
+
 .month {
-  position: absolute;
-  left: 160rpx;
-  top: 54rpx;
-  width: 336rpx;
   color: #2d2926;
   text-align: center;
   font-size: 32rpx;
@@ -93,34 +70,24 @@
 .week-row,
 .days {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   text-align: center;
 }
 
 .week-row {
-  position: absolute;
-  left: 52rpx;
-  top: 160rpx;
-  width: 572rpx;
+  margin-top: 62rpx;
   color: #a49a91;
   font-size: 22rpx;
   line-height: 28rpx;
 }
 
 .week-line {
-  position: absolute;
-  left: 46rpx;
-  top: 188rpx;
-  width: 572rpx;
   height: 1rpx;
   background: #e8ded4;
 }
 
 .days {
-  position: absolute;
-  left: 40rpx;
-  top: 224rpx;
-  width: 612rpx;
+  margin-top: 36rpx;
   row-gap: 34rpx;
 }
 
@@ -163,20 +130,14 @@
 }
 
 .calendar-hint {
-  position: absolute;
-  left: 40rpx;
-  top: 728rpx;
-  width: 590rpx;
+  margin-top: 18rpx;
   color: #a49a91;
   font-size: 24rpx;
   line-height: 36rpx;
 }
 
 .calendar-status {
-  position: absolute;
-  left: 44rpx;
-  top: 344rpx;
-  width: 680rpx;
+  margin-top: 28rpx;
   color: #71877b;
   font-size: 22rpx;
   font-weight: 600;
@@ -184,10 +145,7 @@
 }
 
 .calendar-note {
-  position: absolute;
-  left: 40rpx;
-  top: 820rpx;
-  width: 612rpx;
+  margin-top: 56rpx;
   min-height: 96rpx;
   border-radius: 20rpx;
   background: #f7f2ec;
@@ -198,10 +156,7 @@
 }
 
 .bottom-back {
-  position: absolute;
-  left: 44rpx;
-  top: 1380rpx;
-  margin-top: 0;
+  margin-top: 20rpx;
   height: 40rpx;
   font-size: 26rpx;
   line-height: 40rpx;
