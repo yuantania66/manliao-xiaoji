@@ -9,6 +9,9 @@
 }
 
 .page .type-row > button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   width: auto;
   margin: 0;
   height: 68rpx;
