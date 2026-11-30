@@ -283,7 +283,7 @@
   font-size: 25rpx;
 }
 
-.page .chat-input > button {
+.page .chat-input .chat-send {
   position: absolute;
   right: 19rpx;
   top: 13rpx;
@@ -299,7 +299,7 @@
   line-height: 77rpx;
 }
 
-.chat-input button[disabled] {
+.page .chat-input .chat-send[disabled] {
   background: #d8d1c9;
 }
 
