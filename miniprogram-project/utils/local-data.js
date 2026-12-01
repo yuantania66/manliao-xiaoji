@@ -54,7 +54,14 @@ const readWithGuestMigration = (guestKey, legacyKey) => {
 
 const isGuestOwnerActive = () => getActiveOwner() === "guest";
 
-const readChatMessages = () => isGuestOwnerActive() ? readWithGuestMigration(GUEST_CHAT_KEY, LEGACY_CHAT_KEY) : [];
+const readChatMessages = () => {
+  if (!isGuestOwnerActive()) return [];
+  const messages = readWithGuestMigration(GUEST_CHAT_KEY, LEGACY_CHAT_KEY);
+  if (!Array.isArray(messages)) return [];
+  // Older clients wrote transient failure prompts with this local-only ID prefix.
+  return messages.filter((message) => !(message?.role === "system" &&
+    typeof message.id === "string" && message.id.startsWith("system-status:u_mini-guest-")));
+};
 
 const writeChatMessages = (messages) => isGuestOwnerActive() && safeSet(GUEST_CHAT_KEY, messages);
 

@@ -22,7 +22,8 @@
 
   <scroll-view class="messages" style="bottom: {{messagesBottom}}px;" scroll-y enhanced show-scrollbar="{{messages.length > 0}}" scroll-with-animation scroll-into-view="{{scrollTarget}}" scroll-top="{{scrollTop}}" bindscroll="onMessagesScroll">
     <view class="messages-content">
-      <view wx:if="{{statusText}}" class="mode-notice">{{statusText}}</view>
+      <view wx:if="{{dataMode === 'guest'}}" class="guest-mode-notice">游客聊天记录可在本机查看，登录后不会自动并入账号。</view>
+      <view wx:elif="{{statusText}}" class="mode-notice">{{statusText}}</view>
       <view wx:if="{{isGreetingLoading}}" class="greeting-loading" aria-live="polite">正在准备一句问候…</view>
       <view wx:elif="{{isEmpty}}" class="empty-copy">可以从一点点开始。</view>
       <block wx:for="{{messages}}" wx:key="id">

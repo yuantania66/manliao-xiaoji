@@ -236,7 +236,7 @@ const checkGuestIdentity = () => {
     reopened.inputGuestNickname({ detail: { value: "慢慢来" } });
     reopened.startGuest();
     assert.equal(auth.isGuest(), true);
-    assert.equal(redirected, "/pages/me/me");
+    assert.equal(redirected, "/pages/home/home");
     const me = showMe();
     assert.equal(me.profileNickname, "慢慢来");
     assert.equal(me.guestAvatarPath, reopened.data.guestAvatarPath);
@@ -262,7 +262,7 @@ const checkGuestIdentity = () => {
     assert.equal(auth.isGuest(), true);
     const guestDefaultEntry = makePage(guestPageDefinition);
     guestDefaultEntry.onLoad({});
-    assert.equal(redirected, "/pages/me/me");
+    assert.equal(redirected, "/pages/home/home");
 
     storage.set(guestKey, { ...record, active: false });
     assert.equal(auth.isGuest(), false, "Inactive records must not log in on startup");
@@ -345,7 +345,7 @@ const checkGuestIdentity = () => {
 
     guestWriteFault = "";
     visitor.startGuest();
-    assert.equal(redirected, "/pages/me/me");
+    assert.equal(redirected, "/pages/home/home");
     const me = showMe();
     assert.equal(me.profileNickname, "这次的新昵称");
     assert.equal(me.guestAvatarPath, intendedAvatar);
@@ -359,7 +359,7 @@ const checkGuestIdentity = () => {
     visitor.startGuest();
     assert.equal(guestWriteFault, "", "The immediate read after the successful write must have faulted");
     assert.equal(visitor.data.error, "");
-    assert.equal(redirected, "/pages/me/me");
+    assert.equal(redirected, "/pages/home/home");
     assert.equal(auth.isGuest(), true);
     assert.equal(auth.getGuestProfile()?.nickname, "已保存的新昵称");
     assert.equal(showMe().guestAvatarPath, intendedAvatar);

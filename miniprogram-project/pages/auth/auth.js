@@ -106,7 +106,7 @@ Page({
       if (this.editMode) this.openProfile(auth);
       else this.finishAccountLogin();
     } else if (isGuest() && !this.loginMode) {
-      this.finishAccountLogin();
+      this.finishGuestEntry();
     }
   },
 
@@ -560,10 +560,11 @@ Page({
     }
     this.guestSelection = null;
     this.guestAuthority = null;
-    wx.redirectTo({ url: "/pages/me/me" });
+    this.finishGuestEntry();
   },
   backToGuestWarning() { this.setStage("guestWarn"); },
 
+  finishGuestEntry() { wx.redirectTo({ url: "/pages/home/home" }); },
   finishAccountLogin() { wx.redirectTo({ url: "/pages/me/me" }); },
   beginAttempt() {
     const id = (this.loginAttemptId || 0) + 1;

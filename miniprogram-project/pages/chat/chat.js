@@ -171,6 +171,10 @@ const safeReplyFailureText = (data) => {
     : "这次回复没能生成，请稍后再试。";
 };
 
+const showChatNotice = (title, content) => {
+  wx.showModal({ title, content, showCancel: false, confirmText: "知道了" });
+};
+
 const staleChatAuthority = () => new Error("聊天身份或会话已变化");
 
 Page({
@@ -518,8 +522,7 @@ Page({
       messages: this.prepareMessagesForView(messages),
       isEmpty: messages.length === 0,
       isGreetingLoading: messages.length === 0,
-      scrollTarget: "",
-      statusText: "游客模式，本地聊天不会同步。"
+      scrollTarget: ""
     }, () => {
       if (isCurrent()) this.scrollToInitialTarget(scrollTarget);
     });
@@ -563,16 +566,13 @@ Page({
           messages: this.prepareMessagesForView([withTimeLabel(greeting)]),
           isEmpty: false,
           isGreetingLoading: false,
-          statusText: "游客模式，本地聊天不会同步。",
           scrollTarget: ""
         }, () => { if (isCurrent()) this.scrollToInitialTarget("chat-bottom"); });
       })
       .catch(() => {
         if (requestId !== this.guestGreetingRequestId || !isCurrent()) return;
-        this.setData({
-          isGreetingLoading: false,
-          replyStatusText: "欢迎语暂时没能生成，你可以直接发消息。"
-        });
+        this.setData({ isGreetingLoading: false });
+        showChatNotice("欢迎语暂时没能生成", "你可以直接发消息。");
       })
       .finally(() => {
         if (requestId === this.guestGreetingRequestId && isCurrent()) {
@@ -1030,12 +1030,12 @@ Page({
         this.markReplyTiming("responseMs");
         if (data.status === "failed") {
           this.stopReplyTiming();
-          const systemMessage = systemMessageForView(data.systemMessage) || {
-            id: `system-status:${userMessage.id}`,
-            role: "system",
-            text: safeReplyFailureText(data),
-            createdAt: nowIso()
-          };
+          const systemMessage = systemMessageForView(data.systemMessage);
+          if (!systemMessage) {
+            this.setData({ isSending: false, isTyping: false });
+            showChatNotice("回复提示", safeReplyFailureText(data));
+            return;
+          }
           const failedMessages = sortByTime([
             ...readChatMessages().filter((message) => message.id !== systemMessage.id),
             systemMessage
@@ -1072,7 +1072,6 @@ Page({
         this.setData({
           messages: this.prepareMessagesForView(visibleMessages.map(withTimeLabel)),
           isEmpty: false,
-          statusText: "",
           replyStatusText: "",
           scrollTarget: ""
         }, () => {
@@ -1089,25 +1088,8 @@ Page({
           this.refocusInput();
           return;
         }
-        const systemMessage = {
-          id: `system-status:${userMessage.id}`,
-          role: "system",
-          text: "这次回复没能生成，请稍后再试。",
-          createdAt: nowIso()
-        };
-        const failedMessages = sortByTime([
-          ...readChatMessages().filter((message) => message.id !== systemMessage.id),
-          systemMessage
-        ]);
-        writeChatMessages(failedMessages);
-        this.setData({
-          messages: this.prepareMessagesForView(failedMessages.map(withTimeLabel)),
-          isEmpty: false,
-          isSending: false,
-          isTyping: false,
-          replyStatusText: ""
-        });
-        wx.showToast({ title: "这次回复没能生成，请稍后再试。", icon: "none" });
+        this.setData({ isSending: false, isTyping: false });
+        showChatNotice("这次回复没能生成", "你刚才发的话还在，可以稍后再试。");
       });
   }
 });

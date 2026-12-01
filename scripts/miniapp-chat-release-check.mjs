@@ -17,6 +17,7 @@ let greetingImpl = () => Promise.resolve({
 });
 
 const storage = new Map();
+const chatNotices = [];
 const app = { globalData: {} };
 global.getApp = () => app;
 global.wx = {
@@ -24,10 +25,12 @@ global.wx = {
   setStorageSync: (key, value) => storage.set(key, value),
   removeStorageSync: (key) => storage.delete(key),
   getAccountInfoSync: () => ({ miniProgram: { envVersion: "release" } }),
-  showToast: () => undefined
+  showToast: () => undefined,
+  showModal: (notice) => chatNotices.push(notice)
 };
 
 const localData = require("../miniprogram-project/utils/local-data.js");
+const readStoredGuestMessages = localData.readChatMessages;
 localData.readChatMessages = () => storedMessages.map((message) => ({ ...message }));
 localData.writeChatMessages = (messages) => {
   storedMessages = messages.map((message) => ({ ...message }));
@@ -37,6 +40,15 @@ localData.nowIso = () => "2026-08-27T00:00:00.000Z";
 const auth = require("../miniprogram-project/utils/auth.js");
 const { isCurrentGuestAuthority } = require("../miniprogram-project/utils/guest-session.js");
 auth.enterGuest();
+const legacyGuestChatKey = "xinqingMiniGuestChatMessages";
+storage.set(legacyGuestChatKey, [
+  { id: "u_mini-guest-legacy", role: "user", text: "原话" },
+  { id: "system-status:u_mini-guest-legacy", role: "system", text: "临时提示" },
+  { id: "system-status:mini-guest-legacy", role: "system", text: "正式补救回复", supportFromAssistant: true }
+]);
+assert.deepEqual(readStoredGuestMessages().map(({ text }) => text), ["原话", "正式补救回复"]);
+assert.equal(storage.get(legacyGuestChatKey).length, 3);
+storage.delete(legacyGuestChatKey);
 const layout = require("../miniprogram-project/utils/layout.js");
 layout.getSafeLayout = () => ({
   pageTop: 0,
@@ -147,7 +159,11 @@ await tick();
 await tick();
 assert.deepEqual(storedMessages, []);
 assert.equal(degradedPage.guestGreetingPending, false);
-assert.match(degradedPage.data.replyStatusText, /可以直接发消息/);
+assert.equal(degradedPage.data.isGreetingLoading, false);
+assert.equal(degradedPage.data.replyStatusText, "");
+assert.deepEqual(chatNotices.splice(0), [{
+  title: "欢迎语暂时没能生成", content: "你可以直接发消息。", showCancel: false, confirmText: "知道了"
+}]);
 
 storedMessages = [];
 sendGuestMessageImpl = async () => ({
@@ -158,14 +174,26 @@ const guestFailurePage = createPage();
 guestFailurePage.sendLocalMessage("嗯？");
 await tick();
 await tick();
-assert.deepEqual(storedMessages.map((message) => message.role), ["user", "system"]);
-assert.match(storedMessages[1].text, /回复服务暂时不可用/);
+assert.deepEqual(storedMessages.map((message) => message.role), ["user"]);
+assert.equal(guestFailurePage.data.replyStatusText, "");
+assert.equal(guestFailurePage.data.isSending, false);
+assert.deepEqual(chatNotices.splice(0), [{
+  title: "回复提示", content: "回复服务暂时不可用，请重试。", showCancel: false, confirmText: "知道了"
+}]);
+sendGuestMessageImpl = async () => { throw new Error("synthetic transport failure"); };
+guestFailurePage.sendLocalMessage("这句话已经保留");
+await tick();
+assert.deepEqual(storedMessages.map((message) => message.text), ["嗯？", "这句话已经保留"]);
+assert.deepEqual(chatNotices.splice(0), [{
+  title: "这次回复没能生成", content: "你刚才发的话还在，可以稍后再试。", showCancel: false, confirmText: "知道了"
+}]);
 const guestReloadPage = createPage();
 guestReloadPage.loadLocalMessages();
 assert.deepEqual(
   guestReloadPage.data.messages.map((message) => message.id),
   storedMessages.map((message) => message.id)
 );
+assert.deepEqual(chatNotices, []);
 
 const terminalSupportContent = "合成承接话术。";
 const supportSavedAt = new Date(2026, 7, 27, 2, 0).toISOString();
@@ -186,6 +214,7 @@ assert.equal(firstGuestSupport?.role, "system", "Support presentation must not b
 assert.equal(firstGuestSupport?.createdAt, supportSavedAt);
 assert.equal(firstGuestSupport?.text, terminalSupportContent);
 assert.equal(guestReloadPage.data.isSending, false);
+assert.deepEqual(chatNotices, []);
 const guestSupportReopen = createPage();
 guestSupportReopen.loadLocalMessages();
 assert.equal(guestSupportReopen.data.messages.filter((message) => message.id === firstGuestSupport.id && message.supportFromAssistant).length, 1);

@@ -133,6 +133,13 @@
   line-height: 34rpx;
 }
 
+.guest-mode-notice {
+  margin-bottom: 24rpx;
+  color: #52695e;
+  font-size: 24rpx;
+  line-height: 36rpx;
+}
+
 .empty-copy {
   margin-top: 220rpx;
   width: 640rpx;
