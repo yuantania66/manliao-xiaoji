@@ -140,6 +140,15 @@
   line-height: 36rpx;
 }
 
+.chat-opening {
+  display: grid;
+}
+
+.chat-opening > view {
+  grid-area: 1 / 1;
+  align-self: start;
+}
+
 .empty-copy {
   margin-top: 220rpx;
   width: 640rpx;
@@ -148,6 +157,12 @@
   font-size: 40rpx;
   font-weight: 500;
   line-height: 66rpx;
+}
+
+.mode-notice + .chat-opening > .empty-copy,
+.guest-mode-notice + .chat-opening > .empty-copy {
+  /* The grid keeps the notice's 24rpx bottom margin separate. */
+  margin-top: calc(220rpx - 24rpx);
 }
 
 .greeting-loading {
