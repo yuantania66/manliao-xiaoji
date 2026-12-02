@@ -2,6 +2,18 @@
 
 Follow the global token-efficiency rules at `/Users/yuanyuanyuan/ai-workflow/rules/token-efficient-agent.md` together with this project's rules. Project-specific rules below are not replaced by the global defaults.
 
+## Project Context and Version
+
+1. When starting or resuming work on this project, read the [慢聊小记 2.0 产品说明](docs/release-v2.0/00-product-overview.md) first. Use its links to find the design, requirements, and acceptance evidence for the task.
+2. Before editing, identify the version intended for the task from the latest applicable delivery or acceptance record. Verify that the active worktree, branch, and Git commit match that baseline. For a WeChat preview or release, also verify the frontend and backend commits, WeChat package, and target environment.
+3. If the worktree is on a different baseline, locate the intended worktree before editing. If the records leave the intended version unclear, confirm it with the user before making changes.
+
+For UI work, open the relevant Figma reference and check it against the verified baseline before changing layouts or interactions.
+
+- [登录注册流程](https://www.figma.com/design/r4NE70XQPqQqtJtRIuypJo?node-id=0-1)
+- [慢慢说 · UI3.26](https://www.figma.com/design/r4NE70XQPqQqtJtRIuypJo?node-id=567-186)
+- [写小记 · UI3.26](https://www.figma.com/design/r4NE70XQPqQqtJtRIuypJo?node-id=569-247)
+
 # Mission
 
 Your role is to implement the user's product faithfully.
