@@ -166,6 +166,14 @@ assert.equal(degradedPage.data.isEmpty, true);
 assert.equal(degradedPage.data.showDefaultWelcome, true);
 assert.deepEqual(chatNotices, []);
 
+greetingImpl = async () => ({ assistantMessage: { id: "blank-welcome", content: " " } });
+const blankGreetingPage = createPage();
+blankGreetingPage.loadLocalMessages();
+assert.equal(blankGreetingPage.data.showDefaultWelcome, false);
+await tick();
+assert.equal(blankGreetingPage.data.showDefaultWelcome, true);
+assert.deepEqual(storedMessages, []);
+
 greetingImpl = () => new Promise((resolve) => { resolveGreeting = resolve; });
 sendGuestMessageImpl = async ({ recentMessages }) => {
   assert.deepEqual(recentMessages, [], "Default welcome must not be included in the model input");
@@ -175,12 +183,13 @@ const optionalGreetingPage = createPage();
 optionalGreetingPage.loadMessages();
 assert.equal(optionalGreetingPage.guestGreetingPending, true);
 assert.equal(optionalGreetingPage.data.isGreetingLoading, false);
+assert.equal(optionalGreetingPage.data.showDefaultWelcome, false);
 optionalGreetingPage.sendMessage({ detail: { value: "先说一句" } });
 resolveGreeting({ assistantMessage: { id: "too-late", content: "迟到的欢迎语" } });
 await tick();
 assert.equal(optionalGreetingPage.guestGreetingPending, false);
 assert.equal(optionalGreetingPage.data.isEmpty, false);
-assert.equal(optionalGreetingPage.data.showDefaultWelcome, true);
+assert.equal(optionalGreetingPage.data.showDefaultWelcome, false);
 assert.deepEqual(storedMessages.map(({ text }) => text), ["先说一句", "我听见了。"]);
 assert.deepEqual(chatNotices, []);
 
@@ -697,8 +706,7 @@ try {
 const chatWxml = readFileSync("miniprogram-project/pages/chat/chat.wxml", "utf8");
 assert.match(chatWxml, /show-scrollbar="\{\{messages\.length > 0\}\}"/);
 assert.match(chatWxml, /wx:if="\{\{isGreetingLoading\}\}"/);
-assert.match(chatWxml, /showDefaultWelcome && !targetSessionId && !targetMessageId && !targetDate\}\}" class="message-row message-ai default-welcome">\s*<view class="message-bubble"><text>嗨，今天想聊点什么？<\/text><\/view>/u);
-assert.match(chatWxml, /class="chat-opening">[\s\S]*class="message-row message-ai default-welcome">[\s\S]*?<view wx:if="\{\{isEmpty\}\}" class="empty-copy">可以从一点点开始。<\/view>/u);
+assert.match(chatWxml, /wx:elif="\{\{showDefaultWelcome && !targetSessionId && !targetMessageId && !targetDate\}\}" class="message-row message-ai default-welcome">\s*<view class="message-bubble"><text>嗨，今天想聊点什么？<\/text><\/view>\s*<\/view>\s*<view wx:elif="\{\{isEmpty\}\}" class="empty-copy">可以从一点点开始。<\/view>/u);
 assert.match(chatWxml, /wx:if="\{\{replyStatusText\}\}"/);
 assert.match(chatWxml, /<view class="message-bubble">\s*<view wx:if="\{\{item\.showRecoveryApology && item\.text\}\}">对不起，刚才回晚了。<\/view>\s*<text wx:for="\{\{item\.parts\}\}"/);
 assert.match(chatWxml, /item\.role === 'system' && !item\.supportFromAssistant \? 'message-system' : 'message-ai'/);

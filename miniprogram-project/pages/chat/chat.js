@@ -524,7 +524,7 @@ Page({
       messages: this.prepareMessagesForView(messages),
       isEmpty: messages.length === 0,
       isGreetingLoading: false,
-      showDefaultWelcome: messages.length === 0,
+      showDefaultWelcome: false,
       scrollTarget: ""
     }, () => {
       if (isCurrent()) this.scrollToInitialTarget(scrollTarget);
@@ -548,7 +548,9 @@ Page({
       .then((data) => {
         if (!isCurrent() || readChatMessages().length > 0) return;
         const assistant = data && data.assistantMessage;
-        if (!assistant?.id || typeof assistant.content !== "string" || !assistant.content.trim()) return;
+        if (!assistant?.id || typeof assistant.content !== "string" || !assistant.content.trim()) {
+          throw new Error("开场问候暂时没有生成");
+        }
         const greeting = {
           id: assistant.id,
           role: "assistant",
@@ -566,7 +568,9 @@ Page({
           scrollTarget: ""
         }, () => { if (isCurrent()) this.scrollToInitialTarget("chat-bottom"); });
       })
-      .catch(() => { /* The empty chat already shows its default welcome. */ })
+      .catch(() => {
+        if (isCurrent() && this.data.isEmpty) this.setData({ showDefaultWelcome: true });
+      })
       .finally(() => {
         if (requestId === this.guestGreetingRequestId) this.guestGreetingPending = false;
       });
