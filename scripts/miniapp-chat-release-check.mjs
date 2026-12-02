@@ -161,9 +161,25 @@ assert.deepEqual(storedMessages, []);
 assert.equal(degradedPage.guestGreetingPending, false);
 assert.equal(degradedPage.data.isGreetingLoading, false);
 assert.equal(degradedPage.data.replyStatusText, "");
-assert.deepEqual(chatNotices.splice(0), [{
-  title: "欢迎语暂时没能生成", content: "你可以直接发消息。", showCancel: false, confirmText: "知道了"
-}]);
+assert.equal(degradedPage.data.isEmpty, true);
+assert.deepEqual(chatNotices, []);
+
+greetingImpl = () => new Promise((resolve) => { resolveGreeting = resolve; });
+sendGuestMessageImpl = async ({ recentMessages }) => {
+  assert.deepEqual(recentMessages, [], "Default welcome must not be included in the model input");
+  return { assistantMessage: { id: "first-reply", content: "我听见了。" } };
+};
+const optionalGreetingPage = createPage();
+optionalGreetingPage.loadMessages();
+assert.equal(optionalGreetingPage.guestGreetingPending, true);
+assert.equal(optionalGreetingPage.data.isGreetingLoading, false);
+optionalGreetingPage.sendMessage({ detail: { value: "先说一句" } });
+resolveGreeting({ assistantMessage: { id: "too-late", content: "迟到的欢迎语" } });
+await tick();
+assert.equal(optionalGreetingPage.guestGreetingPending, false);
+assert.equal(optionalGreetingPage.data.isEmpty, false);
+assert.deepEqual(storedMessages.map(({ text }) => text), ["先说一句", "我听见了。"]);
+assert.deepEqual(chatNotices, []);
 
 storedMessages = [];
 sendGuestMessageImpl = async () => ({
@@ -252,6 +268,23 @@ assert.equal(createdSessions, 1);
 assert.deepEqual(initialHistoryReads, [{ historyOnly: true }, undefined]);
 assert.deepEqual(authLoadPage.data.messages.map((item) => item.id), ["auth-greeting"]);
 assert.equal(authLoadPage.data.isGreetingLoading, false);
+
+let rejectDueGreeting;
+listMessagesImpl = async (_sessionId, options) => options?.historyOnly
+  ? { items: [] }
+  : new Promise((_, reject) => { rejectDueGreeting = reject; });
+const authDefaultPage = createPage();
+authDefaultPage.loadMessages();
+assert.equal(authDefaultPage.data.isGreetingLoading, true);
+await tick();
+assert.equal(typeof rejectDueGreeting, "function");
+assert.equal(authDefaultPage.data.isEmpty, true);
+rejectDueGreeting(new Error("synthetic optional greeting failure"));
+await tick();
+assert.equal(authDefaultPage.data.isGreetingLoading, false);
+assert.deepEqual(authDefaultPage.data.messages, []);
+assert.equal(authDefaultPage.data.replyStatusText, "");
+assert.deepEqual(chatNotices, []);
 
 let resolveFailedSend;
 let capturedTurnId = "";
@@ -659,6 +692,7 @@ try {
 const chatWxml = readFileSync("miniprogram-project/pages/chat/chat.wxml", "utf8");
 assert.match(chatWxml, /show-scrollbar="\{\{messages\.length > 0\}\}"/);
 assert.match(chatWxml, /wx:if="\{\{isGreetingLoading\}\}"/);
+assert.match(chatWxml, /isEmpty && dataMode !== 'none'[^\n]+class="empty-copy">我在。想说什么，可以慢慢说。<\/view>/u);
 assert.match(chatWxml, /wx:if="\{\{replyStatusText\}\}"/);
 assert.match(chatWxml, /<view class="message-bubble">\s*<view wx:if="\{\{item\.showRecoveryApology && item\.text\}\}">对不起，刚才回晚了。<\/view>\s*<text wx:for="\{\{item\.parts\}\}"/);
 assert.match(chatWxml, /item\.role === 'system' && !item\.supportFromAssistant \? 'message-system' : 'message-ai'/);

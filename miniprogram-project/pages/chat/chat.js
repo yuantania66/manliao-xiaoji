@@ -521,7 +521,7 @@ Page({
     this.setData({
       messages: this.prepareMessagesForView(messages),
       isEmpty: messages.length === 0,
-      isGreetingLoading: messages.length === 0,
+      isGreetingLoading: false,
       scrollTarget: ""
     }, () => {
       if (isCurrent()) this.scrollToInitialTarget(scrollTarget);
@@ -532,9 +532,8 @@ Page({
   loadInitialGuestGreeting() {
     if (this.guestGreetingPending || readChatMessages().length > 0) return;
     const authority = this.captureGuestPageAuthority();
-    const isCurrent = () => this.isCurrentGuestPageAuthority(authority);
-    const requestId = this.guestGreetingRequestId + 1;
-    this.guestGreetingRequestId = requestId;
+    const requestId = ++this.guestGreetingRequestId;
+    const isCurrent = () => requestId === this.guestGreetingRequestId && this.isCurrentGuestPageAuthority(authority);
     this.guestGreetingPending = true;
     getGuestGreeting({
       kind: "initial",
@@ -544,15 +543,9 @@ Page({
       isCurrent
     })
       .then((data) => {
-        if (
-          requestId !== this.guestGreetingRequestId ||
-          !isCurrent() ||
-          readChatMessages().length > 0
-        ) return;
+        if (!isCurrent() || readChatMessages().length > 0) return;
         const assistant = data && data.assistantMessage;
-        if (!assistant || !assistant.id || !assistant.content) {
-          throw new Error("开场问候暂时没有生成");
-        }
+        if (!assistant?.id || typeof assistant.content !== "string" || !assistant.content.trim()) return;
         const greeting = {
           id: assistant.id,
           role: "assistant",
@@ -569,15 +562,9 @@ Page({
           scrollTarget: ""
         }, () => { if (isCurrent()) this.scrollToInitialTarget("chat-bottom"); });
       })
-      .catch(() => {
-        if (requestId !== this.guestGreetingRequestId || !isCurrent()) return;
-        this.setData({ isGreetingLoading: false });
-        showChatNotice("欢迎语暂时没能生成", "你可以直接发消息。");
-      })
+      .catch(() => { /* The empty chat already shows its default welcome. */ })
       .finally(() => {
-        if (requestId === this.guestGreetingRequestId && isCurrent()) {
-          this.guestGreetingPending = false;
-        }
+        if (requestId === this.guestGreetingRequestId) this.guestGreetingPending = false;
       });
   },
 
@@ -983,6 +970,8 @@ Page({
 
   sendLocalMessage(text) {
     if (this.data.isSending || getDataMode() !== "guest") return;
+    this.guestGreetingRequestId += 1;
+    this.guestGreetingPending = false;
     const deadline = Date.now() + CHAT_REPLY_WAIT_MS;
     const authority = this.captureGuestPageAuthority();
     const isCurrent = () => this.isCurrentGuestPageAuthority(authority);
