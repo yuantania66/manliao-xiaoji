@@ -692,7 +692,7 @@ try {
 const chatWxml = readFileSync("miniprogram-project/pages/chat/chat.wxml", "utf8");
 assert.match(chatWxml, /show-scrollbar="\{\{messages\.length > 0\}\}"/);
 assert.match(chatWxml, /wx:if="\{\{isGreetingLoading\}\}"/);
-assert.match(chatWxml, /isEmpty && dataMode !== 'none'[^\n]+class="empty-copy">我在。想说什么，可以慢慢说。<\/view>/u);
+assert.match(chatWxml, /isEmpty && dataMode !== 'none'[^\n]+class="empty-copy">嗨，今天想聊点什么？<\/view>/u);
 assert.match(chatWxml, /wx:if="\{\{replyStatusText\}\}"/);
 assert.match(chatWxml, /<view class="message-bubble">\s*<view wx:if="\{\{item\.showRecoveryApology && item\.text\}\}">对不起，刚才回晚了。<\/view>\s*<text wx:for="\{\{item\.parts\}\}"/);
 assert.match(chatWxml, /item\.role === 'system' && !item\.supportFromAssistant \? 'message-system' : 'message-ai'/);
