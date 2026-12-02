@@ -125,6 +125,7 @@ assert.equal(storedMessages[0].promptVersion, "proactive-greeting-v1");
 assert.deepEqual(storedMessages[0].interactionMoveEnvelope, {
   schemaVersion: "assistant_interaction_move_v1"
 });
+assert.equal(page.data.showDefaultWelcome, false);
 page.loadLocalMessages();
 assert.equal(greetingCalls, 1);
 
@@ -162,6 +163,7 @@ assert.equal(degradedPage.guestGreetingPending, false);
 assert.equal(degradedPage.data.isGreetingLoading, false);
 assert.equal(degradedPage.data.replyStatusText, "");
 assert.equal(degradedPage.data.isEmpty, true);
+assert.equal(degradedPage.data.showDefaultWelcome, true);
 assert.deepEqual(chatNotices, []);
 
 greetingImpl = () => new Promise((resolve) => { resolveGreeting = resolve; });
@@ -178,6 +180,7 @@ resolveGreeting({ assistantMessage: { id: "too-late", content: "迟到的欢迎�
 await tick();
 assert.equal(optionalGreetingPage.guestGreetingPending, false);
 assert.equal(optionalGreetingPage.data.isEmpty, false);
+assert.equal(optionalGreetingPage.data.showDefaultWelcome, true);
 assert.deepEqual(storedMessages.map(({ text }) => text), ["先说一句", "我听见了。"]);
 assert.deepEqual(chatNotices, []);
 
@@ -205,6 +208,7 @@ assert.deepEqual(chatNotices.splice(0), [{
 }]);
 const guestReloadPage = createPage();
 guestReloadPage.loadLocalMessages();
+assert.equal(guestReloadPage.data.showDefaultWelcome, false);
 assert.deepEqual(
   guestReloadPage.data.messages.map((message) => message.id),
   storedMessages.map((message) => message.id)
@@ -284,6 +288,7 @@ await tick();
 assert.equal(authDefaultPage.data.isGreetingLoading, false);
 assert.deepEqual(authDefaultPage.data.messages, []);
 assert.equal(authDefaultPage.data.replyStatusText, "");
+assert.equal(authDefaultPage.data.showDefaultWelcome, true);
 assert.deepEqual(chatNotices, []);
 
 let resolveFailedSend;
@@ -692,7 +697,7 @@ try {
 const chatWxml = readFileSync("miniprogram-project/pages/chat/chat.wxml", "utf8");
 assert.match(chatWxml, /show-scrollbar="\{\{messages\.length > 0\}\}"/);
 assert.match(chatWxml, /wx:if="\{\{isGreetingLoading\}\}"/);
-assert.match(chatWxml, /isEmpty && dataMode !== 'none'[^\n]+class="empty-copy">嗨，今天想聊点什么？<\/view>/u);
+assert.match(chatWxml, /showDefaultWelcome && !targetSessionId && !targetMessageId && !targetDate\}\}" class="message-row message-ai default-welcome">\s*<view class="message-bubble"><text>嗨，今天想聊点什么？<\/text><\/view>/u);
 assert.match(chatWxml, /wx:if="\{\{replyStatusText\}\}"/);
 assert.match(chatWxml, /<view class="message-bubble">\s*<view wx:if="\{\{item\.showRecoveryApology && item\.text\}\}">对不起，刚才回晚了。<\/view>\s*<text wx:for="\{\{item\.parts\}\}"/);
 assert.match(chatWxml, /item\.role === 'system' && !item\.supportFromAssistant \? 'message-system' : 'message-ai'/);

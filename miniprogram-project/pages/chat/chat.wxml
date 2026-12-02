@@ -25,7 +25,9 @@
       <view wx:if="{{dataMode === 'guest'}}" class="guest-mode-notice">游客聊天记录可在本机查看，登录后不会自动并入账号。</view>
       <view wx:elif="{{statusText}}" class="mode-notice">{{statusText}}</view>
       <view wx:if="{{isGreetingLoading}}" class="greeting-loading" aria-live="polite">正在准备一句问候…</view>
-      <view wx:elif="{{isEmpty && dataMode !== 'none' && !targetSessionId && !targetMessageId && !targetDate && !replyStatusText}}" class="empty-copy">嗨，今天想聊点什么？</view>
+      <view wx:elif="{{showDefaultWelcome && !targetSessionId && !targetMessageId && !targetDate}}" class="message-row message-ai default-welcome">
+        <view class="message-bubble"><text>嗨，今天想聊点什么？</text></view>
+      </view>
       <view wx:elif="{{isEmpty}}" class="empty-copy">可以从一点点开始。</view>
       <block wx:for="{{messages}}" wx:key="id">
         <view id="msg-{{item.id}}" class="message-row {{item.role === 'user' ? 'message-user' : item.role === 'system' && !item.supportFromAssistant ? 'message-system' : 'message-ai'}} {{item.isSelectedTarget ? 'message-selected' : ''}}">

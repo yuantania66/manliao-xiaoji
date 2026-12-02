@@ -204,6 +204,7 @@ Page({
     statusText: "",
     replyStatusText: "",
     isGreetingLoading: false,
+    showDefaultWelcome: false,
     hasPendingTurn: false,
     isReconcilingTurn: false,
     targetSessionId: "",
@@ -394,6 +395,7 @@ Page({
     const recoverHere = pending && (!this.data.targetSessionId || this.data.targetSessionId === pending.sessionId);
     this.setData({ dataMode, statusText: "", replyStatusText: pending ? "发送状态暂时无法确认，请查询结果。" : "",
       messages: [], isEmpty: true, isGreetingLoading: dataMode === "authenticated",
+      showDefaultWelcome: false,
       hasPendingTurn: Boolean(pending), isReconcilingTurn: false, scrollTarget: "", scrollTop: 0 });
     if (dataMode === "authenticated") {
       const loadSession = recoverHere ? Promise.resolve({ id: pending.sessionId }) : this.data.targetSessionId
@@ -427,7 +429,7 @@ Page({
     }
     const sorted = sortByTime(messages);
     this.setData({ messages: this.prepareMessagesForView(sorted), isEmpty: !sorted.length,
-      isGreetingLoading: false, scrollTarget: "" }, () => {
+      isGreetingLoading: false, showDefaultWelcome: !sorted.length, scrollTarget: "" }, () => {
       if (isCurrent()) this.scrollToInitialTarget(this.getInitialScrollTarget(sorted));
     });
   },
@@ -522,6 +524,7 @@ Page({
       messages: this.prepareMessagesForView(messages),
       isEmpty: messages.length === 0,
       isGreetingLoading: false,
+      showDefaultWelcome: messages.length === 0,
       scrollTarget: ""
     }, () => {
       if (isCurrent()) this.scrollToInitialTarget(scrollTarget);
@@ -559,6 +562,7 @@ Page({
           messages: this.prepareMessagesForView([withTimeLabel(greeting)]),
           isEmpty: false,
           isGreetingLoading: false,
+          showDefaultWelcome: false,
           scrollTarget: ""
         }, () => { if (isCurrent()) this.scrollToInitialTarget("chat-bottom"); });
       })
