@@ -9,6 +9,7 @@ let turnSequence = 0;
 const requests = new Map();
 const guestError = (message, reason, statusCode) => Object.assign(new Error(message), { statusCode, details: { reason } });
 const staleError = () => guestError("游客会话已变化，请重新发送。", "GUEST_SESSION_STALE", 409);
+const missingApiError = () => guestError("请先配置 API 地址", "GUEST_API_UNCONFIGURED");
 const validHandle = (value) => Boolean(value && typeof value.ownerId === "string" && value.ownerId &&
   typeof value.conversationId === "string" && value.conversationId &&
   typeof value.credential === "string" && value.credential &&
@@ -22,7 +23,7 @@ const readHandle = () => {
 
 const transport = (method, path, data, credential, timeout = API_TIMEOUT) => new Promise((resolve, reject) => {
   const base = getApiBaseUrl();
-  if (!base) return reject(new Error("请先配置 API 地址"));
+  if (!base) return reject(missingApiError());
   wx.request({
     url: `${base}${path}`, method, data, timeout,
     header: { "content-type": "application/json", "x-guest-transport": "mini",
@@ -95,6 +96,7 @@ const guestRequest = async (path, input, authority = captureGuestAuthority(), is
   const remainingWait = () => deadline === undefined ? API_TIMEOUT : deadline - Date.now();
   const waitExpired = () => guestError("发送状态暂时无法确认，请稍后再试。", "GUEST_EXECUTION_UNKNOWN");
   if (!isCurrent()) throw staleError();
+  if (!getApiBaseUrl()) throw missingApiError();
   if (remainingWait() <= 0) throw waitExpired();
   const { retryOfAttempt, ...generationInput } = input;
   if (!generationInput.turnId) throw new Error("缺少请求标识");

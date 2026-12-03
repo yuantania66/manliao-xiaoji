@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.applyWallpaperAction = exports.getWallpaperView = exports.parseWallpaperAction = exports.parseWallpaperState = exports.selectWallpaperCopy = exports.warmCopyLeaksNoteBody = exports.createGeneratedWallpaperCopy = exports.approvedWallpaperCopy = exports.isGeneratedWallpaperCopy = exports.WallpaperStateError = exports.GENERATED_WALLPAPER_COPY_ID = exports.WALLPAPER_COPIES = exports.WALLPAPER_TEMPLATES = void 0;
+exports.applyWallpaperAction = exports.getWallpaperView = exports.parseWallpaperAction = exports.parseWallpaperState = exports.warmCopyLeaksNoteBody = exports.createGeneratedWallpaperCopy = exports.approvedWallpaperCopy = exports.isGeneratedWallpaperCopy = exports.WallpaperStateError = exports.GENERATED_WALLPAPER_COPY_ID = exports.WALLPAPER_COPIES = exports.LEGACY_DEFAULT_WALLPAPER_COPY = exports.WALLPAPER_COPY_VERSION_HEADER = exports.DEFAULT_WALLPAPER_COPY = exports.WALLPAPER_TEMPLATES = void 0;
 // Shared by the server and the packaged guest client. No network, model or storage access.
 exports.WALLPAPER_TEMPLATES = [
     { id: "garden-light-v1", group: "garden" },
@@ -10,6 +10,18 @@ exports.WALLPAPER_TEMPLATES = [
     { id: "collage-flower-v1", group: "collage" },
     { id: "collage-leaf-v1", group: "collage" },
 ];
+exports.DEFAULT_WALLPAPER_COPY = {
+    copyId: "default-v1",
+    quote: "这一页，留给自己。",
+    caption: "把这一刻记下来，就已经很好了。",
+};
+exports.WALLPAPER_COPY_VERSION_HEADER = "X-Wallpaper-Copy-Version";
+exports.LEGACY_DEFAULT_WALLPAPER_COPY = {
+    copyId: "ordinary-v1",
+    quote: "平常的一天，也有分量。",
+    caption: "那些被记住的小事，慢慢成了生活。",
+};
+// Keep the earlier approved text valid for wallpapers already saved.
 exports.WALLPAPER_COPIES = [
     { copyId: "uncertainty-v1", quote: "没想明白，也可以向前。", caption: "先做一件确定的小事，答案也会在途中出现。" },
     { copyId: "choice-v1", quote: "不是每条路，都要走到底。", caption: "转个方向，也是在认真选择。" },
@@ -18,11 +30,10 @@ exports.WALLPAPER_COPIES = [
     { copyId: "joy-v1", quote: "快乐也值得被认真记住。", caption: "那些微小的好，正在给日子添光。" },
     { copyId: "relationship-v1", quote: "靠近别人，也别丢下自己。", caption: "好的相处，容得下两种声音。" },
     { copyId: "photo-v1", quote: "照片留住的，不只是风景。", caption: "还有那一刻，愿意停下来看的自己。" },
-    { copyId: "ordinary-v1", quote: "平常的一天，也有分量。", caption: "那些被记住的小事，慢慢成了生活。" },
+    exports.LEGACY_DEFAULT_WALLPAPER_COPY,
+    exports.DEFAULT_WALLPAPER_COPY,
 ];
 exports.GENERATED_WALLPAPER_COPY_ID = "generated-v1";
-const patterns = [/(不知道|为什么|想不明白|不清楚)/, /(怎么办|要不要|选择|决定)/,
-    /(难过|失落|委屈|伤心|焦虑)/, /(累|忙|撑|疲|倦)/, /(开心|高兴|喜欢|顺利|满足)/, /(关系|对你|对我|我们)/];
 class WallpaperStateError extends Error {
     constructor(reason) {
         super(reason);
@@ -92,12 +103,6 @@ const warmCopyLeaksNoteBody = (noteContent, copy) => {
     return false;
 };
 exports.warmCopyLeaksNoteBody = warmCopyLeaksNoteBody;
-const selectWallpaperCopy = (content, mediaCount = 0) => {
-    const text = String(content || "").replace(/\s+/g, " ").trim();
-    const index = !text && mediaCount > 0 ? 6 : patterns.findIndex(pattern => pattern.test(text));
-    return { ...exports.WALLPAPER_COPIES[index < 0 ? 7 : index] };
-};
-exports.selectWallpaperCopy = selectWallpaperCopy;
 // null alone means uninitialized. Unknown versions or corrupted data never reset the quota.
 const parseWallpaperState = (value) => {
     if (value === null)
@@ -150,7 +155,7 @@ const getWallpaperView = (state) => {
         revision: current.revision, switchesRemaining: 3 - current.revision };
 };
 exports.getWallpaperView = getWallpaperView;
-const applyWallpaperAction = (state, action, history, initialCopy) => {
+const applyWallpaperAction = (state, action, history, initialCopy = exports.DEFAULT_WALLPAPER_COPY) => {
     // Validate again at the shared transition boundary, including the guest storage path.
     state = (0, exports.parseWallpaperState)(state);
     action = (0, exports.parseWallpaperAction)(action);

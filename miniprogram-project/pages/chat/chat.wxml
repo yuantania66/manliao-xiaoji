@@ -1,10 +1,20 @@
 <view class="page chat-page" style="padding-top: {{pageTop}}px;">
   <view bindtap="goBack" role="button" class="back chat-back" style="top: {{backTop}}px;" hover-class="none">‹ 返回</view>
-  <view class="chat-title">慢慢说。</view>
-  <view class="menu-button" bindtap="toggleMenu">···</view>
+  <view class="chat-paper-leaf" style="bottom: calc({{inputBottom}}px + 18rpx);" aria-hidden="true">
+    <view class="leaf-circle"></view>
+    <view class="leaf-stem"></view>
+    <view class="leaf-one"></view>
+    <view class="leaf-two"></view>
+  </view>
+  <image class="chat-paper-grain" src="/assets/chat-paper-grain.jpg" mode="scaleToFill" aria-hidden="true" />
+  <view class="chat-header" style="top: calc({{pageTop}}px - 32rpx);">
+    <view class="chat-title">慢慢说。</view>
+    <view class="menu-button" bindtap="toggleMenu">···</view>
+    <view wx:if="{{dataMode === 'guest'}}" class="guest-mode-notice">游客聊天记录可在本机查看，登录后不会自动并入账号。</view>
+  </view>
 
   <view wx:if="{{isMenuOpen}}" class="menu-layer" bindtap="toggleMenu"></view>
-  <view wx:if="{{isMenuOpen}}" class="chat-menu">
+  <view wx:if="{{isMenuOpen}}" class="chat-menu" style="top: calc({{pageTop}}px + 61rpx);">
     <view class="menu-item" bindtap="goCalendar">
       <view class="menu-icon calendar-icon">
         <image class="menu-icon-image" src="/assets/menu-calendar.svg" mode="aspectFit" />
@@ -20,21 +30,23 @@
     </view>
   </view>
 
-  <scroll-view class="messages" style="bottom: {{messagesBottom}}px;" scroll-y enhanced show-scrollbar="{{messages.length > 0}}" scroll-with-animation scroll-into-view="{{scrollTarget}}" scroll-top="{{scrollTop}}" bindscroll="onMessagesScroll">
+  <scroll-view class="messages" style="top: calc({{pageTop}}px + 136rpx); bottom: calc({{inputBottom}}px + 140rpx);" scroll-y enhanced show-scrollbar="{{messages.length > 0}}" scroll-with-animation scroll-into-view="{{scrollTarget}}" scroll-top="{{scrollTop}}" bindscroll="onMessagesScroll">
     <view class="messages-content">
-      <view wx:if="{{dataMode === 'guest'}}" class="guest-mode-notice">游客聊天记录可在本机查看，登录后不会自动并入账号。</view>
-      <view wx:elif="{{statusText}}" class="mode-notice">{{statusText}}</view>
+      <view wx:if="{{dataMode !== 'guest' && statusText}}" class="mode-notice">{{statusText}}</view>
       <view wx:if="{{isGreetingLoading}}" class="greeting-loading" aria-live="polite">正在准备一句问候…</view>
       <view wx:elif="{{showDefaultWelcome && !targetSessionId && !targetMessageId && !targetDate}}" class="message-row message-ai default-welcome">
-        <view class="message-bubble"><text>嗨，今天想聊点什么？</text></view>
+        <view class="welcome-sender">小慢</view>
+        <view class="message-bubble">
+          <text>嗨，我是小慢，是个 AI。想聊点什么？咱们可以随便聊两句。</text>
+        </view>
       </view>
-      <view wx:elif="{{isEmpty}}" class="empty-copy">可以从一点点开始。</view>
       <block wx:for="{{messages}}" wx:key="id">
         <view id="msg-{{item.id}}" class="message-row {{item.role === 'user' ? 'message-user' : item.role === 'system' && !item.supportFromAssistant ? 'message-system' : 'message-ai'}} {{item.isSelectedTarget ? 'message-selected' : ''}}">
           <view wx:if="{{item.timeLabel}}" class="message-time">{{item.timeLabel}}</view>
           <view class="message-bubble">
             <view wx:if="{{item.showRecoveryApology && item.text}}">对不起，刚才回晚了。</view>
             <text wx:for="{{item.parts}}" wx:for-item="part" wx:for-index="partIndex" wx:key="partIndex" class="{{part.highlight ? 'message-highlight' : ''}}">{{part.text}}</text>
+            <view wx:if="{{item.showOpeningInvitation}}">{{openingInvitation}}</view>
           </view>
         </view>
       </block>
@@ -47,7 +59,7 @@
   </scroll-view>
 
   <form class="chat-input" style="bottom: {{inputBottom}}px;" bindsubmit="sendMessage">
-    <input name="content" value="{{input}}" focus="{{inputFocus}}" adjust-position="{{false}}" confirm-hold="{{true}}" bindkeyboardheightchange="onKeyboardHeightChange" bindinput="onInput" bindconfirm="sendMessage" confirm-type="send" placeholder="说点什么" />
+    <input name="content" value="{{input}}" focus="{{inputFocus}}" adjust-position="{{false}}" confirm-hold="{{true}}" bindkeyboardheightchange="onKeyboardHeightChange" bindinput="onInput" bindconfirm="sendMessage" confirm-type="send" placeholder="说点什么" placeholder-class="chat-placeholder" />
     <button class="chat-send" form-type="submit" disabled="{{!canSend || isSending || isGreetingLoading || hasPendingTurn}}">发送</button>
   </form>
 </view>

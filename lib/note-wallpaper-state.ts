@@ -8,6 +8,20 @@ export const WALLPAPER_TEMPLATES = [
   { id: "collage-leaf-v1", group: "collage" },
 ] as const;
 
+export const DEFAULT_WALLPAPER_COPY = {
+  copyId: "default-v1",
+  quote: "这一页，留给自己。",
+  caption: "把这一刻记下来，就已经很好了。",
+} as const;
+
+export const WALLPAPER_COPY_VERSION_HEADER = "X-Wallpaper-Copy-Version";
+export const LEGACY_DEFAULT_WALLPAPER_COPY = {
+  copyId: "ordinary-v1",
+  quote: "平常的一天，也有分量。",
+  caption: "那些被记住的小事，慢慢成了生活。",
+} as const;
+
+// Keep the earlier approved text valid for wallpapers already saved.
 export const WALLPAPER_COPIES = [
   { copyId: "uncertainty-v1", quote: "没想明白，也可以向前。", caption: "先做一件确定的小事，答案也会在途中出现。" },
   { copyId: "choice-v1", quote: "不是每条路，都要走到底。", caption: "转个方向，也是在认真选择。" },
@@ -16,13 +30,11 @@ export const WALLPAPER_COPIES = [
   { copyId: "joy-v1", quote: "快乐也值得被认真记住。", caption: "那些微小的好，正在给日子添光。" },
   { copyId: "relationship-v1", quote: "靠近别人，也别丢下自己。", caption: "好的相处，容得下两种声音。" },
   { copyId: "photo-v1", quote: "照片留住的，不只是风景。", caption: "还有那一刻，愿意停下来看的自己。" },
-  { copyId: "ordinary-v1", quote: "平常的一天，也有分量。", caption: "那些被记住的小事，慢慢成了生活。" },
+  LEGACY_DEFAULT_WALLPAPER_COPY,
+  DEFAULT_WALLPAPER_COPY,
 ] as const;
 
 export const GENERATED_WALLPAPER_COPY_ID = "generated-v1" as const;
-
-const patterns = [/(不知道|为什么|想不明白|不清楚)/, /(怎么办|要不要|选择|决定)/,
-  /(难过|失落|委屈|伤心|焦虑)/, /(累|忙|撑|疲|倦)/, /(开心|高兴|喜欢|顺利|满足)/, /(关系|对你|对我|我们)/];
 
 export type WallpaperCopy = { copyId: string; quote: string; caption: string };
 export type WallpaperVersion = { revision: number; templateId: string; allocationOrder: number; requestId: string | null };
@@ -97,12 +109,6 @@ export const warmCopyLeaksNoteBody = (noteContent: unknown, copy: WallpaperCopy)
   return false;
 };
 
-export const selectWallpaperCopy = (content: unknown, mediaCount = 0): WallpaperCopy => {
-  const text = String(content || "").replace(/\s+/g, " ").trim();
-  const index = !text && mediaCount > 0 ? 6 : patterns.findIndex(pattern => pattern.test(text));
-  return { ...WALLPAPER_COPIES[index < 0 ? 7 : index] };
-};
-
 // null alone means uninitialized. Unknown versions or corrupted data never reset the quota.
 export const parseWallpaperState = (value: unknown): WallpaperState | null => {
   if (value === null) return null;
@@ -153,7 +159,7 @@ export const applyWallpaperAction = (
   state: WallpaperState | null,
   action: WallpaperAction,
   history: WallpaperState[],
-  initialCopy?: WallpaperCopy,
+  initialCopy: WallpaperCopy = DEFAULT_WALLPAPER_COPY,
 ): { state: WallpaperState; appliedRevision?: number; replayed?: boolean } => {
   // Validate again at the shared transition boundary, including the guest storage path.
   state = parseWallpaperState(state);

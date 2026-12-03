@@ -23,9 +23,12 @@ import { createRawMemoryFromChatMessage } from "@/services/memory/rawMemoryServi
 const RETURN_GREETING_IDLE_MS = 30 * 60 * 1000;
 const OPEN_GREETING_DEDUPE_MS = 2 * 1000;
 
+type ProactiveGreetingKind = "initial" | "return";
+
 export type ProactiveGreetingExecutionStatus = {
   type: "system_status";
   code: "PROACTIVE_GREETING_FAILED";
+  greetingKind: ProactiveGreetingKind;
   message: string;
   retryable: true;
   turnId: string;
@@ -36,11 +39,12 @@ export type ProactiveGreetingEnsureResult =
   | { status: "not_due" }
   | { status: "retryable_failure"; systemStatus: ProactiveGreetingExecutionStatus };
 
-const retryableGreetingFailure = (sessionId: string): ProactiveGreetingEnsureResult => ({
+const retryableGreetingFailure = (sessionId: string, greetingKind: ProactiveGreetingKind): ProactiveGreetingEnsureResult => ({
   status: "retryable_failure",
   systemStatus: {
     type: "system_status",
     code: "PROACTIVE_GREETING_FAILED",
+    greetingKind,
     message: "欢迎语暂时没生成，可以直接发消息或重新生成。",
     retryable: true,
     turnId: `proactive-greeting:${sessionId}`,
@@ -233,7 +237,7 @@ export const ensureProactiveChatGreeting = async ({
     }));
 
   const generateWithOneRecovery = async (
-    kind: "initial" | "return",
+    kind: ProactiveGreetingKind,
     messages: AiConversationMessage[]
   ) => {
     let lastError: unknown = null;
@@ -256,16 +260,14 @@ export const ensureProactiveChatGreeting = async ({
   };
 
   if (!latestMessage) {
+    const greetingKind = hasAnyCommittedMessage ? "return" : "initial";
     try {
-      const generation = await generateWithOneRecovery(
-        hasAnyCommittedMessage ? "return" : "initial",
-        []
-      );
+      const generation = await generateWithOneRecovery(greetingKind, []);
       const message = await createGreetingMessage({ sessionId, userId, generation, createdAt: now });
       return { status: "committed", message };
     } catch (error) {
       console.error("proactive greeting generation failed", error);
-      return retryableGreetingFailure(sessionId);
+      return retryableGreetingFailure(sessionId, greetingKind);
     }
   }
 
@@ -282,6 +284,6 @@ export const ensureProactiveChatGreeting = async ({
     return { status: "committed", message };
   } catch (error) {
     console.error("proactive greeting generation failed", error);
-    return retryableGreetingFailure(sessionId);
+    return retryableGreetingFailure(sessionId, "return");
   }
 };

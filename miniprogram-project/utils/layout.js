@@ -1,4 +1,4 @@
-const getSafeLayout = () => {
+const getSafeLayout = ({ bottomPadding = 23 } = {}) => {
   const system = wx.getSystemInfoSync();
   const menu = wx.getMenuButtonBoundingClientRect();
   const statusTop = system.statusBarHeight || 20;
@@ -12,8 +12,8 @@ const getSafeLayout = () => {
   const rightSafe = Math.max(16, system.windowWidth - menuLeft + 12);
   const closeRight = 32;
   const bottomSafe = Math.max(
-    23,
-    system.screenHeight - (system.safeArea ? system.safeArea.bottom : system.screenHeight) + 23
+    bottomPadding,
+    system.screenHeight - (system.safeArea ? system.safeArea.bottom : system.screenHeight) + bottomPadding
   );
 
   return {

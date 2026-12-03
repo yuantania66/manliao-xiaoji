@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { applyWallpaperAction, createGeneratedWallpaperCopy, getWallpaperView, parseWallpaperAction, parseWallpaperState,
-  selectWallpaperCopy, WALLPAPER_COPIES, WALLPAPER_TEMPLATES, WallpaperState, WallpaperStateError, type WallpaperCopy } from "../lib/note-wallpaper-state";
+  DEFAULT_WALLPAPER_COPY, LEGACY_DEFAULT_WALLPAPER_COPY, WALLPAPER_COPIES, WALLPAPER_COPY_VERSION_HEADER, WALLPAPER_TEMPLATES,
+  WallpaperState, WallpaperStateError, type WallpaperCopy } from "../lib/note-wallpaper-state";
 
 const DEADLINE_MS = 20_000;
 const HANG_ENV = "NOTE_WALLPAPER_SERVER_CHECK_HANG";
@@ -21,9 +22,11 @@ const run = async () => {
   if (hangMode) {
     await new Promise(() => {});
   }
-  assert.equal(WALLPAPER_COPIES.length, 8);
-  assert.equal(selectWallpaperCopy("累").copyId, "rest-v1");
-  assert.equal(selectWallpaperCopy("", 1).copyId, "photo-v1");
+  assert.deepEqual(DEFAULT_WALLPAPER_COPY, {
+    copyId: "default-v1",
+    quote: "这一页，留给自己。",
+    caption: "把这一刻记下来，就已经很好了。",
+  });
   const generated = createGeneratedWallpaperCopy("把今晚轻轻放下。", "明天的事，明天再碰。");
   assert.ok(generated);
   const generatedParsed = parseWallpaperState(applyWallpaperAction(null, { action: "initialize" }, [], generated).state);
@@ -34,9 +37,15 @@ const run = async () => {
     copy: { copyId: "generated-v1", quote: "短", caption: "也短" },
     versions: [{ revision: 0, templateId: "garden-light-v1", allocationOrder: 1, requestId: null }],
   }), WallpaperStateError);
-  const initialCopy = selectWallpaperCopy("累");
-  const init = (history: WallpaperState[] = []) => applyWallpaperAction(null, { action: "initialize" }, history, initialCopy).state;
+  const initialCopy = DEFAULT_WALLPAPER_COPY;
+  const init = (history: WallpaperState[] = []) => applyWallpaperAction(null, { action: "initialize" }, history).state;
   const initial = init();
+  assert.equal(WALLPAPER_COPIES.length, 9);
+  for (const copy of WALLPAPER_COPIES.filter(item => item.copyId !== initialCopy.copyId)) {
+    const persisted = { ...initial, copy };
+    assert.deepEqual(applyWallpaperAction(persisted, { action: "initialize" }, []).state.copy, copy);
+    assert.deepEqual(applyWallpaperAction(persisted, { action: "switch", requestId: "legacy-switch", expectedRevision: 0 }, []).state.copy, copy);
+  }
   assert.equal(getWallpaperView(initial)?.templateId, "garden-light-v1");
   assert.equal(getWallpaperView(initial)?.switchesRemaining, 3);
   assert.equal(parseWallpaperState(null), null);
@@ -188,15 +197,37 @@ const run = async () => {
       seedNote("note-A"); seedNote("note-B", "synthetic-B");
     };
     type ResponseData = { noteId: string; wallpaper: ReturnType<typeof getWallpaperView>; appliedRevision?: number; replayed?: boolean };
-    const invoke = async (method: "GET" | "POST", body?: unknown, noteId = "note-A", token: string | null = "synthetic-A-token", query = "") => {
+    const invoke = async (method: "GET" | "POST", body?: unknown, noteId = "note-A", token: string | null = "synthetic-A-token", query = "",
+      copyVersion: string | null = DEFAULT_WALLPAPER_COPY.copyId) => {
       const response = await (method === "POST" ? POST : GET)(new Request(`http://localhost/api/notes/${noteId}/wallpaper${query}`, {
-        method, headers: token ? { authorization: `Bearer ${token}` } : {},
+        method, headers: {
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...(copyVersion ? { [WALLPAPER_COPY_VERSION_HEADER]: copyVersion } : {}),
+        },
         ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
       }) as never, { params: Promise.resolve({ noteId }) });
       assert.equal(response.headers.get("Cache-Control"), "no-store");
+      assert.equal(response.headers.get("Vary"), WALLPAPER_COPY_VERSION_HEADER);
       return { status: response.status, body: await response.json() as { data?: ResponseData; error?: { code: string; details?: { reason: string } } } };
     };
     const initialize = { action: "initialize" };
+    reset();
+    const oldInit = await invoke("POST", initialize, "note-A", "synthetic-A-token", "", null);
+    assert.equal(oldInit.status, 200);
+    assert.deepEqual(oldInit.body.data?.wallpaper?.copy, {
+      copyId: "ordinary-v1",
+      quote: "平常的一天，也有分量。",
+      caption: "那些被记住的小事，慢慢成了生活。",
+    });
+    assert.deepEqual(parseWallpaperState(notes.get("note-A")!.wallpaperState)?.copy, DEFAULT_WALLPAPER_COPY);
+    const modernRead = await invoke("GET");
+    assert.deepEqual(modernRead.body.data?.wallpaper, {
+      ...oldInit.body.data?.wallpaper,
+      copy: DEFAULT_WALLPAPER_COPY,
+    });
+    assert.deepEqual((await invoke("GET", undefined, "note-A", "synthetic-A-token", "", "unknown")).body.data?.wallpaper?.copy,
+      LEGACY_DEFAULT_WALLPAPER_COPY);
+    assert.equal(writes, 1, "response compatibility does not write wallpaper state");
     const switchAction = (expectedRevision: number, requestId = `switch-${expectedRevision}`) => ({ action: "switch", expectedRevision, requestId });
     reset();
     assert.deepEqual((await invoke("GET")).body.data, { noteId: "note-A", wallpaper: null }); assert.equal(writes, 0);
@@ -208,7 +239,7 @@ const run = async () => {
       "principal", "user-lock", "session-lock", "clock", "note-lock", "history", "write",
       "principal", "user-lock", "session-lock", "clock", "note-lock",
     ]);
-    assert.equal(first.body.data?.wallpaper?.copy.copyId, "rest-v1");
+    assert.deepEqual(first.body.data?.wallpaper?.copy, DEFAULT_WALLPAPER_COPY);
     assert.deepEqual((await invoke("GET", undefined, "note-A", "synthetic-A-device2")).body.data?.wallpaper, first.body.data?.wallpaper);
     assert.equal((await invoke("POST", initialize)).body.data?.replayed, true); assert.equal(writes, 1);
     notes.get("note-A")!.content = "开心，原文不能出现在壁纸";
@@ -217,6 +248,9 @@ const run = async () => {
     assert.ok(concurrent.every(result => result.status === 200 || result.body.error?.details?.reason === "REVISION_CONFLICT"));
     const second = await invoke("POST", switchAction(1));
     assert.deepEqual(second.body.data?.wallpaper?.copy, first.body.data?.wallpaper?.copy);
+    const oldReplay = await invoke("POST", switchAction(1), "note-A", "synthetic-A-token", "", null);
+    assert.deepEqual(oldReplay.body.data?.wallpaper, { ...second.body.data?.wallpaper, copy: LEGACY_DEFAULT_WALLPAPER_COPY });
+    assert.equal(writes, 3, "legacy replay preserves the allocated revision");
     const replay = await invoke("POST", switchAction(0, "tap-0"));
     assert.equal(replay.body.data?.appliedRevision, 1); assert.equal(replay.body.data?.wallpaper?.revision, 2); assert.equal(writes, 3);
     assert.equal((await invoke("POST", switchAction(1, "tap-0"))).status, 409);
@@ -245,7 +279,7 @@ const run = async () => {
     assert.equal(WALLPAPER_TEMPLATES.length, 6);
 
     reset(); seedNote("photo", "synthetic-A", "", ["private-image"]);
-    assert.equal((await invoke("POST", initialize, "photo")).body.data?.wallpaper?.copy.copyId, "photo-v1");
+    assert.deepEqual((await invoke("POST", initialize, "photo")).body.data?.wallpaper?.copy, DEFAULT_WALLPAPER_COPY);
     notes.get("note-A")!.isDraft = true;
     assert.equal((await invoke("POST", initialize)).status, 404);
     reset(); notes.get("note-A")!.wallpaperState = { schemaVersion: 99 };
@@ -285,6 +319,12 @@ const run = async () => {
 
     // Direct service path: auth before AI; unauthorized/expired must not call the model.
     const { noteWallpaper } = await import("../services/notes/noteWallpaperService");
+    const { generateNoteWarmCopy } = await import("../services/notes/noteWarmCopyService");
+    const privateDraft = "今天发生了一件私事，只想自己留着。";
+    assert.deepEqual(await generateNoteWarmCopy({
+      content: privateDraft,
+      provider: async () => ({ text: JSON.stringify({ quote: privateDraft, caption: "把心放轻一点。" }) }),
+    }), DEFAULT_WALLPAPER_COPY, "rejected model copy falls back without reprinting the note");
     const { AppError } = await import("../lib/errors");
     const { createGeneratedWallpaperCopy: makeGenerated } = await import("../lib/note-wallpaper-state");
     const generatedSeed = makeGenerated("把今晚轻轻放下。", "明天的事，明天再碰。");
@@ -301,6 +341,8 @@ const run = async () => {
     assert.equal(aiCalls, 1);
     assert.equal(authorized.wallpaper?.copy.copyId, "generated-v1");
     assert.equal(authorized.wallpaper?.copy.quote, "把今晚轻轻放下。");
+    assert.deepEqual((await invoke("GET", undefined, "note-A", "synthetic-A-token", "", null)).body.data?.wallpaper,
+      authorized.wallpaper, "generated copy passes through for older clients");
     aiCalls = 0;
     const replayed = await noteWallpaper(hashToken("synthetic-A-token"), "note-A", { action: "initialize" }, {
       generateWarmCopy: countingGenerator,
@@ -351,14 +393,14 @@ const run = async () => {
       generateWarmCopy: async () => { throw new Error("synthetic model unavailable"); },
     });
     aiCalls = 0;
-    assert.equal((await noteWallpaper(hashToken("synthetic-A-token"), "note-A", initialize as never,
-      {generateWarmCopy: countingGenerator})).wallpaper?.copy.copyId, "rest-v1");
+    assert.deepEqual((await noteWallpaper(hashToken("synthetic-A-token"), "note-A", initialize as never,
+      {generateWarmCopy: countingGenerator})).wallpaper?.copy, DEFAULT_WALLPAPER_COPY);
     assert.equal(aiCalls, 0, "failed AI retains durable fallback, retry never regenerates");
     reset();
     const edited = await noteWallpaper(hashToken("synthetic-A-token"), "note-A", initialize as never, {
       generateWarmCopy: async () => { notes.get("note-A")!.content = "新的小记"; return generatedSeed!; },
     });
-    assert.equal(edited.wallpaper?.copy.copyId, "rest-v1", "late AI from old content cannot publish after edit");
+    assert.deepEqual(edited.wallpaper?.copy, DEFAULT_WALLPAPER_COPY, "late AI from old content cannot publish after edit");
 
     reset();
     const currentDraft = "更新过的小记";
@@ -406,7 +448,7 @@ const run = async () => {
         assert.equal(firstResult.status, scenario === "joiner-revoked" ? 200 : scenario === "owner-revoked" ? 403 : 401, scenario);
         assert.equal(joinedResult.status, scenario === "first-revoked" ? 200 : scenario === "owner-revoked" ? 403 : 401, scenario);
         if (scenario === "first-revoked") {
-          assert.equal(joinedResult.wallpaper?.copy.copyId, "rest-v1");
+          assert.deepEqual(joinedResult.wallpaper?.copy, DEFAULT_WALLPAPER_COPY);
           assert.equal(joinedResult.wallpaper?.switchesRemaining, 3);
           assert.deepEqual((await noteWallpaper(hashToken("synthetic-A-device2"), "note-A")).wallpaper, joinedResult.wallpaper);
         }

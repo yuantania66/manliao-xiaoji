@@ -13,7 +13,7 @@ import {
   parseCommittedAssistantMoveEnvelope,
 } from "@/conversation-os";
 import { createChatReply } from "@/services/ai/chatOrchestrationService";
-import { isExecutionPublishable, toUserSafeExecutionStatus } from "@/services/ai/chatExecutionLifecycle";
+import { isCommittedRecoveredOrdinaryReply, isExecutionPublishable, toUserSafeExecutionStatus } from "@/services/ai/chatExecutionLifecycle";
 import { selectChatFailureSupport } from "@/services/ai/chatFailureSupport";
 import { startChatSupervision } from "@/services/ai/chatSupervisionPreview";
 import { AiConversationMessage, AiJudgeResult } from "@/services/ai/types";
@@ -259,6 +259,11 @@ export async function POST(request: NextRequest) {
         committedMessageId: assistantMoveId,
         ...(interactionMoveEnvelope ? { interactionMoveEnvelope } : {}),
       };
+      const winningAttempt = committedExecution.attempts.at(-1);
+      const recoveryApology = managed && winningAttempt && isCommittedRecoveredOrdinaryReply(committedExecution, {
+        conversationId, turnId, messageId: assistantMoveId, requestId: committedExecution.requestId,
+        attemptId: winningAttempt.attemptId, content: reply.generation.text,
+      });
       if (debugTrace) debugTrace.execution = committedExecution;
       return {
         status: "committed",
@@ -266,7 +271,8 @@ export async function POST(request: NextRequest) {
           id: assistantMoveId,
           role: "assistant",
           content: reply.generation.text,
-          createdAt,
+          createdAt: recoveryApology ? new Date().toISOString() : createdAt,
+          ...(recoveryApology ? { recoveryApology: true } : {}),
           promptVersion: reply.generation.promptVersion,
           interactionMoveEnvelope,
           ...(publicationOnly ? { unverifiedInteraction: true } : {}),

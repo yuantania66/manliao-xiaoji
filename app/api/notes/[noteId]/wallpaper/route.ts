@@ -2,7 +2,10 @@ import { NextRequest } from "next/server";
 import { failFromError, ok } from "@/lib/api-response";
 import { getBearerToken, hashToken } from "@/lib/auth";
 import { AppError } from "@/lib/errors";
-import { parseWallpaperAction, WallpaperStateError } from "@/lib/note-wallpaper-state";
+import {
+  DEFAULT_WALLPAPER_COPY, LEGACY_DEFAULT_WALLPAPER_COPY, parseWallpaperAction,
+  WALLPAPER_COPY_VERSION_HEADER, WallpaperStateError,
+} from "@/lib/note-wallpaper-state";
 import { noteWallpaper } from "@/services/notes/noteWallpaperService";
 
 export const dynamic = "force-dynamic";
@@ -26,12 +29,20 @@ const handle = async (request: NextRequest, context: Context, write: boolean) =>
       catch { throw new AppError("VALIDATION_ERROR", "请求体必须是 JSON", 400); }
       action = parseWallpaperAction(body);
     }
-    response = ok(await noteWallpaper(hashToken(token), noteId, action));
+    const result = await noteWallpaper(hashToken(token), noteId, action);
+    const wallpaper = result.wallpaper;
+    // Earlier clients validate the exact curated text. Adapt only the response view.
+    const needsLegacyCopy = wallpaper?.copy.copyId === DEFAULT_WALLPAPER_COPY.copyId &&
+      request.headers.get(WALLPAPER_COPY_VERSION_HEADER) !== DEFAULT_WALLPAPER_COPY.copyId;
+    response = ok(needsLegacyCopy
+      ? { ...result, wallpaper: { ...wallpaper, copy: LEGACY_DEFAULT_WALLPAPER_COPY } }
+      : result);
   } catch (error) {
     response = failFromError(error instanceof WallpaperStateError
       ? new AppError("VALIDATION_ERROR", "壁纸请求无效", 400) : error);
   }
   response.headers.set("Cache-Control", "no-store");
+  response.headers.append("Vary", WALLPAPER_COPY_VERSION_HEADER);
   return response;
 };
 export const GET = (request: NextRequest, context: Context) => handle(request, context, false);

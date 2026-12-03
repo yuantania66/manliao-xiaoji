@@ -49,13 +49,24 @@ const systemMessageForView = (message) => message && message.id && message.conte
       ...(hasAssistantSupport(message) ? { supportFromAssistant: true } : {})
     }
   : null;
-const remoteMessages = (data) => sortByTime(Array.from(new Map([...(data.items || []),
-  ...Object.values(data.turnResult || {}).filter((item) => item && item.id && item.content)
-].map((item) => [item.id, withTimeLabel({
-  id: item.id, role: item.role, text: item.content, createdAt: item.createdAt,
-  ...(hasRecoveryApology(item) ? { showRecoveryApology: true } : {}),
-  ...(hasAssistantSupport(item) ? { supportFromAssistant: true } : {})
-})])).values()));
+const OPENING_INVITATION = "可以从一点点开始";
+const isProactiveGreeting = (message) => message.role === "assistant" && (
+  message.interactionMoveEnvelope?.origin?.kind === "proactive_greeting" ||
+  /^chat-proactive-greeting-v\d+$/.test(message.promptVersion || "")
+);
+
+const remoteMessages = (data) => {
+  const rows = [...(data.items || []),
+    ...Object.values(data.turnResult || {}).filter((item) => item && item.id && item.content)
+  ];
+  const unique = sortByTime(Array.from(new Map(rows.map((item) => [item.id, item])).values()));
+  return unique.map((item, index) => withTimeLabel({
+    id: item.id, role: item.role, text: item.content, createdAt: item.createdAt,
+    ...(index === 0 && !data.hasMore && isProactiveGreeting(item) ? { isOpeningGreeting: true } : {}),
+    ...(hasRecoveryApology(item) ? { showRecoveryApology: true } : {}),
+    ...(hasAssistantSupport(item) ? { supportFromAssistant: true } : {})
+  }));
+};
 
 const TIME_DIVIDER_GAP = 3 * 60 * 1000;
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
@@ -185,9 +196,7 @@ Page({
     actionTop: 98,
     actionRight: 132,
     panelTop: 154,
-    messagesTop: 180,
-    messagesBottom: 138,
-    inputBottom: 46,
+    inputBottom: 42,
     input: "",
     inputFocus: false,
     messages: [],
@@ -205,6 +214,7 @@ Page({
     replyStatusText: "",
     isGreetingLoading: false,
     showDefaultWelcome: false,
+    openingInvitation: OPENING_INVITATION + "。",
     hasPendingTurn: false,
     isReconcilingTurn: false,
     targetSessionId: "",
@@ -321,7 +331,7 @@ Page({
   },
 
   updateSafeLayout() {
-    const layout = getSafeLayout();
+    const layout = getSafeLayout({ bottomPadding: 8 });
     this.bottomSafe = layout.bottomSafe;
     this.setData({
       pageTop: layout.pageTop,
@@ -330,8 +340,6 @@ Page({
       actionTop: layout.actionTop,
       actionRight: layout.actionRight,
       panelTop: layout.panelTop,
-      messagesTop: layout.titleTop + 68,
-      messagesBottom: layout.bottomSafe + 66,
       inputBottom: layout.bottomSafe
     });
   },
@@ -366,10 +374,7 @@ Page({
     const isCurrent = this.captureViewGuard();
     const height = Math.max(0, Number(event.detail && event.detail.height) || 0);
     const inputBottom = height > 0 ? height + 8 : this.bottomSafe;
-    this.setData({
-      inputBottom,
-      messagesBottom: inputBottom + 66
-    }, () => {
+    this.setData({ inputBottom }, () => {
       if (isCurrent()) this.scrollTo("chat-bottom");
     });
   },
@@ -422,8 +427,16 @@ Page({
     this.setData({ sessionId: "", statusText: "请先登录，或在首页选择游客模式。" });
   },
 
-  showRemoteMessages(data, isCurrent, pending = null) {
+  showRemoteMessages(data, isCurrent, pending = null, includeReturnGreeting = false) {
     const messages = remoteMessages(data);
+    const greeting = data.greetingStatus;
+    if (includeReturnGreeting && greeting?.code === "PROACTIVE_GREETING_FAILED" && greeting.greetingKind === "return") {
+      messages.push(withTimeLabel({
+        id: `local-return-greeting-${this.data.sessionId}`, role: "assistant",
+        text: "嗨，又见面了。上次的话想接着聊吗？换个话题也行。",
+        createdAt: nowIso()
+      }));
+    }
     if (pending && !messages.some((item) => item.id === pending.turnId)) {
       messages.push(withTimeLabel({ id: `local-${pending.turnId}`, role: "user", text: pending.content, createdAt: pending.createdAt }));
     }
@@ -441,7 +454,7 @@ Page({
     if (!isCurrent()) return;
     this.setData({ isGreetingLoading: this.data.messages.length === 0 });
     listMessages(authority.sessionId).then((data) => {
-      if (isCurrent()) this.showRemoteMessages(data, isCurrent);
+      if (isCurrent()) this.showRemoteMessages(data, isCurrent, null, true);
     }).catch(() => {
       if (isCurrent()) this.setData({ isGreetingLoading: false });
     });
@@ -561,7 +574,7 @@ Page({
         };
         writeChatMessages([greeting]);
         this.setData({
-          messages: this.prepareMessagesForView([withTimeLabel(greeting)]),
+          messages: this.prepareMessagesForView([withTimeLabel({ ...greeting, isOpeningGreeting: true })]),
           isEmpty: false,
           isGreetingLoading: false,
           showDefaultWelcome: false,
@@ -587,8 +600,13 @@ Page({
   prepareMessagesForView(messages) {
     const targetMessageId = this.data.targetMessageId;
     const query = this.data.searchQuery;
-    return applyTimeDividers(messages).map((message) => ({
+    const isOrdinaryEntry = !this.data.targetSessionId && !targetMessageId && !this.data.targetDate;
+    return applyTimeDividers(messages).map((message, index) => ({
       ...message,
+      showOpeningInvitation: isOrdinaryEntry && index === 0 &&
+        (message.isOpeningGreeting === true || isProactiveGreeting(message)) &&
+        typeof message.text === "string" && Boolean(message.text.trim()) &&
+        !message.text.includes(OPENING_INVITATION),
       isSelectedTarget: Boolean(targetMessageId) && message.id === targetMessageId,
       parts: targetMessageId && message.id === targetMessageId
         ? splitTextByQuery(message.text, query)
@@ -1056,6 +1074,7 @@ Page({
           role: "assistant",
           text: data.assistantMessage.content,
           createdAt: data.assistantMessage.createdAt || nowIso(),
+          ...(hasRecoveryApology(data.assistantMessage) ? { showRecoveryApology: true } : {}),
           promptVersion: data.assistantMessage.promptVersion || null,
           interactionMoveEnvelope: data.assistantMessage.interactionMoveEnvelope || null
         };
@@ -1086,6 +1105,10 @@ Page({
           return;
         }
         this.setData({ isSending: false, isTyping: false });
+        if (error?.details?.reason === "GUEST_API_UNCONFIGURED") {
+          showChatNotice("聊天服务未连接", "这条消息没有发给小慢。连接聊天服务后可以再试。");
+          return;
+        }
         showChatNotice("这次回复没能生成", "你刚才发的话还在，可以稍后再试。");
       });
   }

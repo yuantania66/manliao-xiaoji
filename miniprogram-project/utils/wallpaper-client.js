@@ -2,7 +2,7 @@
 const { getDataMode, getDataOwner, captureIdentityAuthority, isCurrentIdentityAuthority } = require('./auth');
 const { readNotes, writeNotes } = require('./local-data');
 const { request } = require('./request');
-const { WALLPAPER_TEMPLATES, parseWallpaperState, selectWallpaperCopy,
+const { WALLPAPER_TEMPLATES, parseWallpaperState, DEFAULT_WALLPAPER_COPY, WALLPAPER_COPY_VERSION_HEADER,
   applyWallpaperAction, getWallpaperView, approvedWallpaperCopy } = require('./note-wallpaper-state');
 
 const LIMIT_TEXT = '这条小记的换版式次数已用完';
@@ -32,6 +32,7 @@ async function requestWallpaper(noteId, owner, action, authority = captureIdenti
       url: `/api/notes/${encodeURIComponent(noteId)}/wallpaper`,
       method: action ? 'POST' : 'GET',
       data: action,
+      headers: { [WALLPAPER_COPY_VERSION_HEADER]: DEFAULT_WALLPAPER_COPY.copyId },
       timeout: WALLPAPER_REQUEST_TIMEOUT_MS
     });
     assertCurrent();
@@ -47,7 +48,7 @@ async function requestWallpaper(noteId, owner, action, authority = captureIdenti
   const state = parseWallpaperState(note.wallpaperState === undefined ? null : note.wallpaperState);
   if (!action) return getWallpaperView(state);
   const history = notes.map(item => parseWallpaperState(item.wallpaperState === undefined ? null : item.wallpaperState)).filter(Boolean);
-  const result = applyWallpaperAction(state, action, history, selectWallpaperCopy(note.content, Array.isArray(note.images) ? note.images.length : 0));
+  const result = applyWallpaperAction(state, action, history);
   if (!result.replayed) {
     assertCurrent();
     const updated = notes.slice();

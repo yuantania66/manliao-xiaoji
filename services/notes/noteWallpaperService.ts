@@ -7,7 +7,6 @@ import {
   warmCopyLeaksNoteBody,
   getWallpaperView,
   parseWallpaperState,
-  selectWallpaperCopy,
   type WallpaperAction,
   type WallpaperCopy,
   WallpaperStateError,
@@ -115,8 +114,7 @@ const runLockedWallpaper = async (
       return parsed;
     });
     const mediaCount = Array.isArray(note.mediaUrls) ? note.mediaUrls.length : 0;
-    const seedCopy = selectWallpaperCopy(note.content, mediaCount);
-    const result = applyWallpaperAction(state, action, history, state ? undefined : seedCopy);
+    const result = applyWallpaperAction(state, action, history);
     if (!result.replayed) {
       // Wallpaper changes are not text edits; preserve Note.updatedAt and creation requestHash.
       const count = await tx.$executeRaw`

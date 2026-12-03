@@ -705,4 +705,52 @@ const approvedCopy = WALLPAPER_COPIES[0];
 assert.deepEqual(getShareableSlip(approvedCopy), { quote: approvedCopy.quote, caption: approvedCopy.caption });
 assert.equal(getShareableSlip({ ...approvedCopy, quote: "合成原始小记" }), null);
 
+const { requestWallpaper } = require("../miniprogram-project/utils/wallpaper-client.js");
+storage.clear();
+auth.enterGuest();
+const guestWallpaperNote = local.createNote({ content: "很累的一天" }, "guest");
+assert.ok(guestWallpaperNote);
+const guestWallpaper = await requestWallpaper(guestWallpaperNote.id, "guest", { action: "initialize" });
+assert.deepEqual(guestWallpaper.copy, {
+  copyId: "default-v1",
+  quote: "这一页，留给自己。",
+  caption: "把这一刻记下来，就已经很好了。",
+});
+assert.deepEqual(getShareableSlip(guestWallpaper.copy), {
+  quote: guestWallpaper.copy.quote,
+  caption: guestWallpaper.copy.caption,
+});
+const guestSwitch = await requestWallpaper(guestWallpaperNote.id, "guest", {
+  action: "switch", requestId: "guest-theme", expectedRevision: 0
+});
+assert.notEqual(guestSwitch.templateId, guestWallpaper.templateId);
+assert.deepEqual(guestSwitch.copy, guestWallpaper.copy);
+
+auth.saveAuth({ token: "wallpaper-capability-token", expiresAt: "2999-01-01T00:00:00.000Z", user: { id: "wallpaper-user" } });
+const wallpaperRequest = wx.request;
+const priorRequestStub = requestModule.request;
+const wallpaperClientPath = require.resolve("../miniprogram-project/utils/wallpaper-client.js");
+const wallpaperClientModule = require.cache[wallpaperClientPath];
+const advertisedMethods = [];
+wx.request = ({ method, header, success }) => {
+  advertisedMethods.push(method);
+  assert.equal(header["X-Wallpaper-Copy-Version"], "default-v1");
+  assert.equal(header.Authorization, "Bearer wallpaper-capability-token");
+  success({ statusCode: 200, data: { ok: true, data: { noteId: "wallpaper-note", wallpaper: guestWallpaper } } });
+};
+try {
+  // Earlier note fixtures stub the request module; inspect the real transport here.
+  requestModule.request = originalNoteRequest;
+  delete require.cache[wallpaperClientPath];
+  const { requestWallpaper: requestAuthenticatedWallpaper } = require(wallpaperClientPath);
+  const owner = "authenticated:wallpaper-user";
+  assert.deepEqual(await requestAuthenticatedWallpaper("wallpaper-note", owner, null), guestWallpaper);
+  assert.deepEqual(await requestAuthenticatedWallpaper("wallpaper-note", owner, { action: "initialize" }), guestWallpaper);
+  assert.deepEqual(advertisedMethods, ["GET", "POST"]);
+} finally {
+  wx.request = wallpaperRequest;
+  requestModule.request = priorRequestStub;
+  require.cache[wallpaperClientPath] = wallpaperClientModule;
+}
+
 console.log("Miniapp note release check passed.");

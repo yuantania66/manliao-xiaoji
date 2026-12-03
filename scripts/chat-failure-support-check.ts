@@ -26,12 +26,17 @@ const execution = (risk: ChatRiskDecision | null): ChatExecutionTrace => ({
 
 const apology = "对不起，刚才让你等了，这次我没能答上。";
 const text = (turn: ChatSupervisionInput, risk: ChatRiskDecision | null) => selectChatFailureSupport(execution(risk), turn)?.message;
-assert.equal(text(input("我想知道怎么开这个文件。"), ordinary), apology);
+const ordinaryApology = "对不起，让你等了，这次我没能回上。";
+for (const message of [
+  "我想知道怎么开这个文件。",
+  "我说不清自己为什么难受。我想继续说。",
+  "我说不清自己为什么难受。我想继续说。先别再问我。",
+  "我说不清自己为什么难受。我想继续说。让我安静一下。",
+  "我很难受。",
+]) {
+  assert.equal(text(input(message), ordinary), ordinaryApology);
+}
 assert.equal(text(input("我想知道怎么开这个文件。"), null), apology);
-assert.match(text(input("我说不清自己为什么难受。我想继续说。"), ordinary)!, /半句也行/);
-assert.equal(text(input("我说不清自己为什么难受。我想继续说。先别再问我。"), ordinary), apology);
-assert.equal(text(input("我说不清自己为什么难受。我想继续说。让我安静一下。"), ordinary), apology);
-assert.equal(text(input("我很难受。"), ordinary), apology);
 
 const self = "我正在被打";
 const gz = input(`我现在在广州市。${self}，我不方便说话。`);

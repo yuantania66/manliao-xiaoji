@@ -44,7 +44,7 @@ assert.equal((noteWarmCopy.match(/\bcallModel\s*\(/gu) ?? []).length, 1,
 assert(
   noteWarmCopy.includes("createGeneratedWallpaperCopy(quote, caption)") &&
     noteWarmCopy.includes("warmCopyLeaksNoteBody(content, copy)") &&
-    noteWarmCopy.includes("selectWallpaperCopy(content, mediaCount)") &&
+    noteWarmCopy.includes("({ ...DEFAULT_WALLPAPER_COPY })") &&
     !/\b(?:createResponsePlan|generateChatReply|prisma)\b/u.test(noteWarmCopy),
   "Note Wallpaper must validate decorative copy and keep a curated fallback outside Planning, Chat and persistence."
 );

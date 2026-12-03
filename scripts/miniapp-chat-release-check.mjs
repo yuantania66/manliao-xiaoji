@@ -11,7 +11,7 @@ let greetingImpl = () => Promise.resolve({
     role: "assistant",
     content: "今天想随便聊聊，还是从此刻在意的事说起？",
     createdAt: "2026-08-27T00:00:00.000Z",
-    promptVersion: "proactive-greeting-v1",
+    promptVersion: "chat-proactive-greeting-v5",
     interactionMoveEnvelope: { schemaVersion: "assistant_interaction_move_v1" }
   }
 });
@@ -121,12 +121,25 @@ assert.equal(greetingCalls, 1);
 await tick();
 await tick();
 assert.equal(storedMessages.length, 1);
-assert.equal(storedMessages[0].promptVersion, "proactive-greeting-v1");
+assert.equal(storedMessages[0].promptVersion, "chat-proactive-greeting-v5");
 assert.deepEqual(storedMessages[0].interactionMoveEnvelope, {
   schemaVersion: "assistant_interaction_move_v1"
 });
 assert.equal(page.data.showDefaultWelcome, false);
-page.loadLocalMessages();
+assert.equal(page.data.openingInvitation, "可以从一点点开始。");
+assert.equal(page.data.messages[0].showOpeningInvitation, true);
+assert.equal(page.data.messages[0].text, storedMessages[0].text);
+assert.ok(!storedMessages[0].text.includes(page.data.openingInvitation));
+const alreadyInvited = { ...storedMessages[0], text: "嗨！可以从一点点开始！" };
+assert.equal(page.prepareMessagesForView([alreadyInvited])[0].showOpeningInvitation, false);
+page.onUnload();
+const reopenedGreetingPage = createPage();
+reopenedGreetingPage.loadMessages();
+assert.deepEqual(reopenedGreetingPage.data.messages.map(({ id }) => id), ["guest-greeting-1"]);
+assert.equal(reopenedGreetingPage.data.showDefaultWelcome, false);
+assert.equal(reopenedGreetingPage.data.messages[0].showOpeningInvitation, true);
+reopenedGreetingPage.data.targetDate = "2026-08-27";
+assert.equal(reopenedGreetingPage.prepareMessagesForView(reopenedGreetingPage.data.messages)[0].showOpeningInvitation, false);
 assert.equal(greetingCalls, 1);
 
 storedMessages = [];
@@ -224,7 +237,7 @@ assert.deepEqual(
 );
 assert.deepEqual(chatNotices, []);
 
-const terminalSupportContent = "合成承接话术。";
+const terminalSupportContent = "对不起，让你等了，这次我没能回上。";
 const supportSavedAt = new Date(2026, 7, 27, 2, 0).toISOString();
 let guestSupportSends = 0;
 sendGuestMessageImpl = async ({ turnId, recentMessages }) => {
@@ -251,6 +264,24 @@ guestSupportReopen.sendLocalMessage("后续合成消息");
 await tick();
 assert.equal(guestSupportSends, 2, "Reopening does not submit another turn");
 
+const guestRecoveredAt = new Date(2026, 7, 27, 2, 0).toISOString();
+sendGuestMessageImpl = async () => ({
+  status: "committed",
+  assistantMessage: {
+    id: "guest-recovered-reply", role: "assistant", content: "我听到了。",
+    createdAt: guestRecoveredAt, recoveryApology: true
+  }
+});
+guestSupportReopen.sendLocalMessage("请接着聊。");
+await tick();
+const recoveredGuest = guestSupportReopen.data.messages.find((message) => message.id === "guest-recovered-reply");
+assert.equal(recoveredGuest?.showRecoveryApology, true);
+assert.equal(recoveredGuest?.createdAt, guestRecoveredAt);
+assert.equal(recoveredGuest?.text, "我听到了。");
+const guestRecoveryReopen = createPage();
+guestRecoveryReopen.loadLocalMessages();
+assert.equal(guestRecoveryReopen.data.messages.find((message) => message.id === "guest-recovered-reply")?.showRecoveryApology, true);
+
 auth.saveAuth({ token: "fixture-auth", user: { id: "fixture-user" }, expiresAt: "2999-01-01T00:00:00.000Z" });
 let createdSessions = 0;
 const initialHistoryReads = [];
@@ -266,7 +297,8 @@ listMessagesImpl = async (sessionId, options) => {
     items: [{
       id: "auth-greeting",
       role: "assistant",
-      content: "欢迎回来",
+      content: "嗨，今天过得怎么样？",
+      promptVersion: "chat-proactive-greeting-v5",
       createdAt: "2026-08-27T00:00:00.000Z"
     }]
   };
@@ -280,7 +312,27 @@ await tick();
 assert.equal(createdSessions, 1);
 assert.deepEqual(initialHistoryReads, [{ historyOnly: true }, undefined]);
 assert.deepEqual(authLoadPage.data.messages.map((item) => item.id), ["auth-greeting"]);
+assert.equal(authLoadPage.data.messages[0].showOpeningInvitation, true);
 assert.equal(authLoadPage.data.isGreetingLoading, false);
+
+const returnGreeting = {
+  id: "auth-return-greeting",
+  role: "assistant",
+  content: "欢迎回来。",
+  interactionMoveEnvelope: { origin: { kind: "proactive_greeting" } },
+  createdAt: "2026-08-28T00:00:01.000Z"
+};
+const paginatedPage = createPage();
+paginatedPage.showRemoteMessages({ items: [returnGreeting], hasMore: true }, () => true);
+assert.equal(paginatedPage.data.messages[0].showOpeningInvitation, false);
+paginatedPage.showRemoteMessages({
+  items: [
+    { id: "earlier-user-message", role: "user", content: "之前的原话", createdAt: "2026-08-27T00:00:00.000Z" },
+    returnGreeting
+  ],
+  hasMore: false
+}, () => true);
+assert.deepEqual(paginatedPage.data.messages.map((item) => item.showOpeningInvitation), [false, false]);
 
 let rejectDueGreeting;
 listMessagesImpl = async (_sessionId, options) => options?.historyOnly
@@ -298,6 +350,38 @@ assert.equal(authDefaultPage.data.isGreetingLoading, false);
 assert.deepEqual(authDefaultPage.data.messages, []);
 assert.equal(authDefaultPage.data.replyStatusText, "");
 assert.equal(authDefaultPage.data.showDefaultWelcome, true);
+assert.deepEqual(chatNotices, []);
+
+const previousMessage = {
+  id: "previous-return-user", role: "user", content: "之前聊过的话。",
+  createdAt: "2026-08-26T00:00:00.000Z"
+};
+const returnNotice = "嗨，又见面了。上次的话想接着聊吗？换个话题也行。";
+const returnFailure = {
+  code: "PROACTIVE_GREETING_FAILED",
+  greetingKind: "return",
+  message: "欢迎语暂时没生成，可以直接发消息或重新生成。"
+};
+let requestsForReturn = 0;
+listMessagesImpl = async (_sessionId, options) => {
+  if (options?.historyOnly) return { items: [previousMessage] };
+  requestsForReturn += 1;
+  return { items: [previousMessage], greetingStatus: returnFailure };
+};
+const returnFallbackPage = createPage();
+returnFallbackPage.loadMessages();
+await tick();
+await tick();
+assert.equal(returnFallbackPage.data.showDefaultWelcome, false);
+assert.deepEqual(returnFallbackPage.data.messages.map((message) => message.text), [previousMessage.content, returnNotice]);
+assert.equal(requestsForReturn, 1);
+const historyFromCalendar = createPage();
+historyFromCalendar.data.targetDate = "2026-08-26";
+historyFromCalendar.loadMessages();
+await tick();
+await tick();
+assert.deepEqual(historyFromCalendar.data.messages.map((message) => message.text), [previousMessage.content]);
+assert.equal(requestsForReturn, 1, "A history entry must not request or display a return greeting");
 assert.deepEqual(chatNotices, []);
 
 let resolveFailedSend;
@@ -672,6 +756,19 @@ try {
   auth.enterGuest();
   storedMessages = [];
   sendGuestMessageImpl = realGuestSend;
+  storage.set(apiConfig.API_ENV_KEY, "unconfigured-preview");
+  const unconfiguredPage = createPage();
+  unconfiguredPage.sendLocalMessage("离线预览也要保留原话");
+  await advance(0);
+  assert.equal(guestRequests.length, 0);
+  assert.equal(unconfiguredPage.data.isSending, false);
+  assert.deepEqual(storedMessages.map(({ text }) => text), ["离线预览也要保留原话"]);
+  assert.deepEqual(chatNotices.splice(0), [{
+    title: "聊天服务未连接", content: "这条消息没有发给小慢。连接聊天服务后可以再试。",
+    showCancel: false, confirmText: "知道了"
+  }]);
+  storage.delete(apiConfig.API_ENV_KEY);
+  storedMessages = [];
   const guestTimeoutPage = createPage();
   guestTimeoutPage.sendLocalMessage("等待游客会话");
   await advance(0);
@@ -706,7 +803,9 @@ try {
 const chatWxml = readFileSync("miniprogram-project/pages/chat/chat.wxml", "utf8");
 assert.match(chatWxml, /show-scrollbar="\{\{messages\.length > 0\}\}"/);
 assert.match(chatWxml, /wx:if="\{\{isGreetingLoading\}\}"/);
-assert.match(chatWxml, /wx:elif="\{\{showDefaultWelcome && !targetSessionId && !targetMessageId && !targetDate\}\}" class="message-row message-ai default-welcome">\s*<view class="message-bubble"><text>嗨，今天想聊点什么？<\/text><\/view>\s*<\/view>\s*<view wx:elif="\{\{isEmpty\}\}" class="empty-copy">可以从一点点开始。<\/view>/u);
+assert.match(chatWxml, /wx:elif="\{\{showDefaultWelcome && !targetSessionId && !targetMessageId && !targetDate\}\}" class="message-row message-ai default-welcome">\s*<view class="welcome-sender">小慢<\/view>\s*<view class="message-bubble">\s*<text>嗨，我是小慢，是个 AI。想聊点什么？咱们可以随便聊两句。<\/text>\s*<\/view>/u);
+assert.match(chatWxml, /<view wx:if="\{\{item\.showOpeningInvitation\}\}">\{\{openingInvitation\}\}<\/view>/u);
+assert.doesNotMatch(chatWxml, /class="empty-copy"/);
 assert.match(chatWxml, /wx:if="\{\{replyStatusText\}\}"/);
 assert.match(chatWxml, /<view class="message-bubble">\s*<view wx:if="\{\{item\.showRecoveryApology && item\.text\}\}">对不起，刚才回晚了。<\/view>\s*<text wx:for="\{\{item\.parts\}\}"/);
 assert.match(chatWxml, /item\.role === 'system' && !item\.supportFromAssistant \? 'message-system' : 'message-ai'/);

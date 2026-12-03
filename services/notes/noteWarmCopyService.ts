@@ -1,6 +1,6 @@
 import {
   createGeneratedWallpaperCopy,
-  selectWallpaperCopy,
+  DEFAULT_WALLPAPER_COPY,
   warmCopyLeaksNoteBody,
   type WallpaperCopy,
 } from "@/lib/note-wallpaper-state";
@@ -58,7 +58,7 @@ export const generateNoteWarmCopy = async ({
   mediaCount?: number;
   provider?: NoteWarmCopyProvider;
 }): Promise<WallpaperCopy> => {
-  const fallback = () => selectWallpaperCopy(content, mediaCount);
+  const fallback = () => ({ ...DEFAULT_WALLPAPER_COPY });
   if (!provider && !isAiProviderConfigured()) return fallback();
   const messages = buildMessages(String(content || ""), mediaCount);
   try {

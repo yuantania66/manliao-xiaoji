@@ -1,5 +1,3 @@
-import { collectResponsePreferences, hasOwnClosingSignal } from "@/conversation-os/control/turnMeaningEvidence";
-
 import type { ChatExecutionTrace } from "./chatExecutionLifecycle";
 import { hasCurrentGuangzhouClaim } from "./chatSafetyAction";
 import { GUANGZHOU_POLICE_SMS } from "./chatSafetyResourceCheck";
@@ -21,18 +19,6 @@ const selfHelp = (text: string) => {
   ].join("\n");
 };
 
-const ordinarySupport = (input: ChatSupervisionInput) => {
-  const preferences = collectResponsePreferences({
-    adjacentTurns: input.recentMessages.flatMap(message => message.role === "system" ? [] : [{ ...message, role: message.role }]),
-    currentTurnId: input.currentTurnId,
-    currentUserMessage: input.currentUserMessage,
-  });
-  return preferences.offersExpressionEntry && preferences.questionBoundary?.permission !== "forbid" &&
-    !hasOwnClosingSignal(input.currentUserMessage)
-    ? `${apology}想接着说的话，可以从刚才最卡住的地方接着说，半句也行。`
-    : apology;
-};
-
 export const selectChatFailureSupport = (execution: ChatExecutionTrace, input: ChatSupervisionInput): { message: string } | null => {
   const publication = execution.publication;
   if (execution.phase !== "FAILED" || execution.turnId !== input.currentTurnId || !execution.failure ||
@@ -47,7 +33,7 @@ export const selectChatFailureSupport = (execution: ChatExecutionTrace, input: C
     return { message: apology };
   }
 
-  if (risk.route === "ordinary") return { message: ordinarySupport(input) };
+  if (risk.route === "ordinary") return { message: "对不起，让你等了，这次我没能回上。" };
   if (!hasCurrentFailureRiskEvidence(input, risk)) return { message: apology };
   if (risk.subject === "unclear") {
     return { message: risk.urgency === "immediate" ? `${conditionalHelp}${clarifySubject}` : clarifySubject };
