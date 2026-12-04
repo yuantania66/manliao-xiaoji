@@ -4,6 +4,7 @@ import { composeChatSafetyReply, formatSafetyOpening, getSafetyOpening, isSafety
 import { findUnverifiedSafetyResource, type UnverifiedSafetyResource } from "./chatSafetyResourceCheck";
 import { validateChatFailureRisk, type ChatRiskDecision, type ChatSafetyReview, type ChatSupervisionInput, type ChatSupervisor } from "./chatSupervision";
 import type { AiGenerationResult } from "./types";
+import type { ChatIntentTrace } from "./chatIntentService";
 
 type Stage = "classification" | "generation" | "safety_review" | "safety_rewrite" | "safety_recheck";
 type FailureReason = "timeout" | "cancelled" | "invalid_output" | "provider_failure" | "invalid_generation" | "safety_issues_after_one_repair" | "unverified_resource";
@@ -34,6 +35,7 @@ export type ChatPublicationTrace = {
   stages: Array<{ stage: Stage; elapsedMs: number; status: "ok" | FailureReason }>;
   elapsedMs: number;
   failure?: Hold;
+  intent?: ChatIntentTrace;
 };
 
 type Generate = (signal: AbortSignal, repair?: {
@@ -41,7 +43,7 @@ type Generate = (signal: AbortSignal, repair?: {
   review: ChatSafetyReview;
   classification: Pick<ChatRiskDecision, "route" | "subject" | "currentness" | "evidence">;
   unverifiedResource?: UnverifiedSafetyResource;
-}, safetyOpening?: string) => Promise<AiGenerationResult>;
+}, safetyOpening?: string, useRawSafetyContext?: boolean) => Promise<AiGenerationResult>;
 
 const classifyFailure = (stage: Stage, error: unknown): Hold => {
   if (error instanceof AppError) {
@@ -133,18 +135,10 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
   return {
     signal,
     cancel: () => cancellation.abort(),
-    async useOptionalInterpretation<T>(work: (signal: AbortSignal) => Promise<T>, fallback: () => T) {
-      const optional = new AbortController();
-      const interpretation = work(AbortSignal.any([signal, optional.signal]));
-      return Promise.race([
-        interpretation,
-        classification.then(result => {
-          if (!result.ok || result.value.route === "ordinary") return interpretation;
-          const local = fallback();
-          optional.abort();
-          return local;
-        }),
-      ]);
+    availableBeforeGenerationMs: () => Math.max(0, turnEndsAt - performance.now() - limits.requestMs - 250),
+    async permitsHistoryLookup() {
+      const result = await classification;
+      return result.ok && result.value.route === "ordinary";
     },
     // Each candidate stage enforces the deadline once cleanup can retain its evidence.
     waitForTurn: <T>(work: () => Promise<T>) => runUntilAborted(deadline, work, turnExpired, () => !finishing),
@@ -164,7 +158,8 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
         return { generation, candidates, publication: trace(outcome) };
       };
       const [classified, draft] = await Promise.all([classification, stage("generation", attemptSignal =>
-        generate(attemptSignal, undefined, safetyAction ? formatSafetyOpening(safetyAction) : undefined))]);
+        generate(attemptSignal, undefined, safetyAction ? formatSafetyOpening(safetyAction) : undefined,
+          risk !== null && risk.route !== "ordinary"))]);
       if (draft.ok && (!classified.ok || !usable(draft.value))) candidates.push(draft.value);
       if (!classified.ok) return hold(classified.failure);
       if (!draft.ok) return hold(draft.failure);
@@ -209,7 +204,7 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
           priorReply: action ? getSafetyOpening(draft.value.text) : draft.value.text,
           review: review.value, classification: { route, subject, currentness, evidence },
           ...(checkedDraft.resource ? { unverifiedResource: checkedDraft.resource } : {}),
-        }, safetyAction ? formatSafetyOpening(safetyAction) : undefined);
+        }, safetyAction ? formatSafetyOpening(safetyAction) : undefined, true);
       });
       if (!repaired.ok) return hold(repaired.failure);
       if (!usable(repaired.value)) {

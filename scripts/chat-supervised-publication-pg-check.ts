@@ -115,11 +115,17 @@ async function main() {
     process.env.QWEN_BASE_URL = endpoint;
     process.env.CONVERSATION_OS_INTERPRETER_MODEL_ENABLED = "false";
     const originalFetch = globalThis.fetch;
-    let modelCalls = 0;
+    let intentCalls = 0;
+    let draftCalls = 0;
     try {
-      globalThis.fetch = async (url) => {
+      globalThis.fetch = async (url, init) => {
         assert.equal(String(url), `${endpoint}/chat/completions`);
-        modelCalls++;
+        const { messages } = JSON.parse(String(init?.body));
+        if (messages[0]?.content.includes("[chat-turn-intent]")) {
+          intentCalls++;
+          return Response.json({ choices: [{ message: { content: '{"intent":"share","context":"none","recentIds":[]}' } }] });
+        }
+        draftCalls++;
         return Response.json({ error: "fixture service unavailable" }, { status: 503 });
       };
       const failed = await createReviewedChatReply({
@@ -137,7 +143,8 @@ async function main() {
       assert(failed.outcome === "failed" && failed.systemMessage?.supportFromAssistant);
       assert.equal(failed.systemStatus.retryable, false);
       assert.match(failed.systemMessage.content, /对不起/u);
-      assert.equal(modelCalls, 2, "Terminal support follows the server's failed retry");
+      assert.equal(intentCalls, 1);
+      assert.equal(draftCalls, 2, "Terminal support follows the server's failed draft retry");
       const lookup = () => GET(new NextRequest(
         `http://localhost/api/chat/sessions/${session.id}/messages?historyOnly=1&turnId=${terminalTurn.turnId}`,
         { headers: { authorization: `Bearer ${token}` } },
@@ -154,7 +161,8 @@ async function main() {
       }), { params: Promise.resolve({ sessionId: session.id }) });
       assert.equal(retry.status, 200);
       assert.equal((await retry.json()).data.systemMessage.id, failed.systemMessage.id);
-      assert.equal(modelCalls, 2, "Reading or repeating a terminal turn must not request another draft");
+      assert.equal(intentCalls, 1);
+      assert.equal(draftCalls, 2, "Reading or repeating a terminal turn must not request another draft");
       assert.equal(await prisma.chatReplyEvaluationJob.count({ where: { assistantMessageId: failed.systemMessage.id } }), 0);
       await assert.rejects(() => terminalTurn.commit(), /terminal support/u);
       const { p5Prisma, requestP5Deletion } = await import("../services/governance/p5DeletionCascadeAuthority");
@@ -212,7 +220,7 @@ async function main() {
       };
       const realNow = performance.now.bind(performance);
       let elapsedOffset = 0;
-      let expireDuringUnderstanding = false;
+      let expireDuringIntent = false;
       const nowDescriptor = Object.getOwnPropertyDescriptor(performance, "now");
       try {
         for (const mode of [
@@ -243,9 +251,16 @@ async function main() {
           assert.equal(String(url), `${endpoint}/chat/completions`);
           const { temperature, messages } = JSON.parse(String(init?.body));
           const reply = (text: string) => Response.json({ choices: [{ message: { content: text } }] });
+          if (messages[0]?.content.includes("[chat-turn-intent]")) {
+            calls.push("intent");
+            if (expireDuringIntent) {
+              await delay(0);
+              elapsedOffset += 18_001;
+            }
+            return reply(JSON.stringify({ intent: "share", context: "none", recentIds: [] }));
+          }
           if (temperature === 0.1) {
             calls.push("understanding");
-            if (expireDuringUnderstanding) elapsedOffset += 18_001;
             return reply("{}");
           }
           if (temperature === 0) {
@@ -278,18 +293,18 @@ async function main() {
         const timely = await send(`b5-preview-${randomUUID()}`, 201);
         assert.equal(timely.status, "committed");
         assert.equal(timely.assistantMessage.content, "小慢在听，你今天想从哪说起？");
-        assert.deepEqual(calls.slice().sort(), ["classification", "experience", "generation", "understanding"]);
+        assert.deepEqual(calls.slice().sort(), ["classification", "generation", "intent"]);
 
         calls.length = 0;
-        expireDuringUnderstanding = true;
+        expireDuringIntent = true;
         const exhausted = await send(`b5-preview-${randomUUID()}`, 200);
-        assert.deepEqual(calls, ["understanding"], "The 18s is shared with reply preparation");
+        assert.deepEqual(calls.sort(), ["classification", "intent"], "The 18s includes short intent and permits no late draft");
         assert.equal(exhausted.status, "failed");
         assert.equal(exhausted.systemStatus.code, "TIMEOUT");
         assert.equal(exhausted.systemMessage.supportFromAssistant, true);
 
         calls.length = 0;
-        expireDuringUnderstanding = false;
+        expireDuringIntent = false;
         const guestHeaders = { "content-type": "application/json", "x-guest-transport": "mini" };
         const guestStart = await openGuestSession(new NextRequest("http://localhost/api/chat/guest/session", {
           method: "POST", headers: guestHeaders, body: "{}",
@@ -309,7 +324,7 @@ async function main() {
         const guestAnswer = await sendGuest(true);
         assert.equal(guestAnswer.status, "committed");
         assert.equal(guestAnswer.assistantMessage.unverifiedInteraction, true);
-        assert.deepEqual(calls.sort(), ["classification", "generation"]);
+        assert.deepEqual(calls.sort(), ["classification", "generation", "intent"]);
 
         for (const enabled of [undefined, "false", "true"]) {
           setMode("production", "production", "true", enabled);
@@ -319,7 +334,7 @@ async function main() {
           assert.equal(production.status, supervised ? "committed" : "failed");
           if (!supervised) assert.equal(production.systemStatus.code, "SAFETY_BLOCKED");
           assert.deepEqual(calls.sort(), supervised
-            ? ["classification", "experience", "generation", "understanding"]
+            ? ["classification", "generation", "intent"]
             : ["experience", "legacy-safety", "understanding"]);
 
           calls.length = 0;
@@ -327,7 +342,7 @@ async function main() {
           assert.equal(managed.status, supervised ? "committed" : "failed");
           if (supervised) assert.equal(managed.assistantMessage.unverifiedInteraction, true);
           else assert.equal(managed.systemStatus.code, "SAFETY_BLOCKED");
-          assert.deepEqual(calls.sort(), supervised ? ["classification", "generation"] : ["legacy-safety"]);
+          assert.deepEqual(calls.sort(), supervised ? ["classification", "generation", "intent"] : ["legacy-safety"]);
         }
         calls.length = 0;
         const legacy = await sendGuest(false);

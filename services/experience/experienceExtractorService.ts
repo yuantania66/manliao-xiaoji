@@ -22,6 +22,8 @@ type ExtractExperienceInput = {
   createdAt: Date;
 };
 
+type ExperienceDb = Pick<Prisma.TransactionClient, "event" | "emotionSlice" | "eventRelation">;
+
 type ExtractedEvent = {
   title: string;
   description?: string;
@@ -261,7 +263,7 @@ const mergeSourceMessageIds = (value: Prisma.JsonValue | null | undefined, messa
   return [...new Set([...ids, messageId])];
 };
 
-const findMatchingEvent = async ({
+const findMatchingEvent = async (db: ExperienceDb, {
   userId,
   eventDate,
   title,
@@ -270,7 +272,7 @@ const findMatchingEvent = async ({
   eventDate: Date;
   title: string;
 }) => {
-  const events = await prisma.event.findMany({
+  const events = await db.event.findMany({
     where: { userId, eventDate },
     select: { id: true, title: true, sourceMessageIds: true, importanceScore: true },
   });
@@ -285,7 +287,7 @@ const findMatchingEvent = async ({
   );
 };
 
-const upsertEvent = async ({
+const upsertEvent = async (db: ExperienceDb, {
   userId,
   messageId,
   event,
@@ -295,12 +297,12 @@ const upsertEvent = async ({
   event: ExtractedEvent;
 }) => {
   const eventDate = parseDateOnly(event.eventDate!);
-  const existing = await findMatchingEvent({ userId, eventDate, title: event.title });
+  const existing = await findMatchingEvent(db, { userId, eventDate, title: event.title });
   const importanceScore = clamp(event.importanceScore, 0, 1) ?? 0;
   const isCoreEvent = Boolean(event.isCoreEventCandidate) || importanceScore >= 0.7;
 
   if (existing) {
-    return prisma.event.update({
+    return db.event.update({
       where: { id: existing.id },
       data: {
         description: event.description,
@@ -315,7 +317,7 @@ const upsertEvent = async ({
     });
   }
 
-  return prisma.event.create({
+  return db.event.create({
     data: {
       userId,
       title: event.title,
@@ -333,7 +335,7 @@ const upsertEvent = async ({
   });
 };
 
-const createEmotionSlices = async ({
+const createEmotionSlices = async (db: ExperienceDb, {
   userId,
   messageId,
   messageDate,
@@ -355,7 +357,7 @@ const createEmotionSlices = async ({
     if (!emotionType) continue;
     const event = slice.eventTitle ? eventByTitle.get(normalizeTitle(slice.eventTitle)) : undefined;
     created.push(
-      await prisma.emotionSlice.create({
+      await db.emotionSlice.create({
         data: {
           userId,
           eventId: event?.id,
@@ -377,7 +379,7 @@ const createEmotionSlices = async ({
   return created;
 };
 
-const createEventRelations = async ({
+const createEventRelations = async (db: ExperienceDb, {
   userId,
   relations,
   eventByTitle,
@@ -396,7 +398,7 @@ const createEventRelations = async ({
         ? relation.relationType
         : "UNRELATED";
     created.push(
-      await prisma.eventRelation.create({
+      await db.eventRelation.create({
         data: {
           userId,
           fromEventId: fromEvent.id,
@@ -417,7 +419,7 @@ const createEventRelations = async ({
   return created;
 };
 
-const inferRecoveryRelation = async ({
+const inferRecoveryRelation = async (db: ExperienceDb, {
   userId,
   eventByTitle,
   content,
@@ -432,7 +434,7 @@ const inferRecoveryRelation = async ({
   const currentEvent = [...eventByTitle.values()].find((event) => /跑步|运动/.test(event.title));
   if (!currentEvent) return [];
 
-  const prior = await prisma.event.findFirst({
+  const prior = await db.event.findFirst({
     where: {
       userId,
       eventDate: parseDateOnly(messageDate),
@@ -456,25 +458,32 @@ const inferRecoveryRelation = async ({
   ];
 };
 
-export const extractExperienceFromChatMessage = async (input: ExtractExperienceInput) => {
-  const messageDate = formatDateInTimeZone(input.createdAt);
-  const dayStart = parseDateOnly(messageDate);
-  const dayEnd = new Date(Date.UTC(dayStart.getUTCFullYear(), dayStart.getUTCMonth(), dayStart.getUTCDate() + 1));
-  const existingEvents = await prisma.event.findMany({
-    where: {
-      userId: input.userId,
-      eventDate: { gte: dayStart, lt: dayEnd },
-    },
+const findEventsForDay = (db: ExperienceDb, userId: string, date: string) => {
+  const dayStart = parseDateOnly(date);
+  const dayEnd = new Date(dayStart);
+  dayEnd.setUTCDate(dayEnd.getUTCDate() + 1);
+  return db.event.findMany({
+    where: { userId, eventDate: { gte: dayStart, lt: dayEnd } },
     select: { id: true, title: true },
     orderBy: { createdAt: "asc" },
   });
+};
+
+export const prepareExperienceExtraction = async (
+  input: ExtractExperienceInput,
+  { includeExistingEventTitles = true } = {},
+) => {
+  const messageDate = formatDateInTimeZone(input.createdAt);
+  const existingEvents = includeExistingEventTitles
+    ? await findEventsForDay(prisma, input.userId, messageDate)
+    : null;
 
   let extraction: ExperienceExtractionPayload | null = null;
   if (!input.signal?.aborted && !LOW_INFORMATION_PATTERN.test(input.content.trim())) {
     extraction = await callExtractorModel({
       content: input.content,
       messageDate,
-      existingEventTitles: existingEvents.map((event) => event.title),
+      existingEventTitles: existingEvents?.map((event) => event.title) ?? [],
       signal: input.signal,
     }).catch(() => null);
   }
@@ -483,7 +492,21 @@ export const extractExperienceFromChatMessage = async (input: ExtractExperienceI
   if (!extraction || (extraction.events.length === 0 && extraction.emotionSlices.length === 0)) {
     extraction = localExtraction;
   }
+  return {
+    messageDate,
+    existingEvents,
+    extraction,
+    noteCandidate: extraction.noteCandidate ?? localExtraction.noteCandidate,
+  };
+};
 
+export const writeExperienceExtraction = async (
+  input: ExtractExperienceInput,
+  prepared: Awaited<ReturnType<typeof prepareExperienceExtraction>>,
+  db: ExperienceDb = prisma,
+) => {
+  const { messageDate, extraction, noteCandidate } = prepared;
+  const existingEvents = prepared.existingEvents ?? await findEventsForDay(db, input.userId, messageDate);
   const sanitizedEvents = extraction.events
     .map((event) => sanitizeEvent(event, messageDate))
     .filter((event): event is ExtractedEvent => Boolean(event));
@@ -494,13 +517,13 @@ export const extractExperienceFromChatMessage = async (input: ExtractExperienceI
     eventByTitle.set(normalizeTitle(event.title), event);
   }
   for (const event of sanitizedEvents) {
-    const saved = await upsertEvent({ userId: input.userId, messageId: input.messageId, event });
+    const saved = await upsertEvent(db, { userId: input.userId, messageId: input.messageId, event });
     createdEvents.push(saved);
     eventByTitle.set(normalizeTitle(saved.title), saved);
     eventByTitle.set(normalizeTitle(event.title), saved);
   }
 
-  const createdEmotionSlices = await createEmotionSlices({
+  const createdEmotionSlices = await createEmotionSlices(db, {
     userId: input.userId,
     messageId: input.messageId,
     messageDate,
@@ -509,13 +532,24 @@ export const extractExperienceFromChatMessage = async (input: ExtractExperienceI
     eventByTitle,
   });
 
-  const inferredRelations = await inferRecoveryRelation({
+  // Deferred writes must have a traceable derivative for this source before linking existing events.
+  if (prepared.existingEvents === null && !createdEvents.length && !createdEmotionSlices.length) {
+    return {
+      promptVersion: EXPERIENCE_EXTRACTOR_PROMPT_VERSION,
+      events: [],
+      emotionSlices: [],
+      eventRelations: [],
+      noteCandidate,
+    };
+  }
+
+  const inferredRelations = await inferRecoveryRelation(db, {
     userId: input.userId,
     eventByTitle,
     content: input.content,
     messageDate,
   });
-  const createdEventRelations = await createEventRelations({
+  const createdEventRelations = await createEventRelations(db, {
     userId: input.userId,
     relations: [...extraction.eventRelations, ...inferredRelations],
     eventByTitle,
@@ -526,6 +560,9 @@ export const extractExperienceFromChatMessage = async (input: ExtractExperienceI
     events: createdEvents,
     emotionSlices: createdEmotionSlices,
     eventRelations: createdEventRelations,
-    noteCandidate: extraction.noteCandidate ?? localExtraction.noteCandidate,
+    noteCandidate,
   };
 };
+
+export const extractExperienceFromChatMessage = async (input: ExtractExperienceInput) =>
+  writeExperienceExtraction(input, await prepareExperienceExtraction(input));

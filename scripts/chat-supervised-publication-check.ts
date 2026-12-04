@@ -96,28 +96,15 @@ const deferredParallel = async (first: "draft" | "classification") => {
   assert(!isExecutionPublishable({ ...trace, publication: { ...trace.publication!, winnerAttemptId: "stale" } }));
 };
 
-const optionalInterpretationRespectsRouting = async (routedRisk: ChatRiskDecision) => {
+const historyEligibilityRespectsRouting = async (routedRisk: ChatRiskDecision) => {
   const classification = deferred<ChatRiskDecision>();
-  const interpretation = deferred<string>();
   const publication = start({ classify: () => classification.promise, review: async () => approved });
-  let interpretationSignal: AbortSignal | undefined;
-  let selected = false;
-  const prepared = publication.useOptionalInterpretation(signal => {
-    interpretationSignal = signal;
-    return interpretation.promise;
-  }, () => "local").then(value => { selected = true; return value; });
-  classification.resolve(routedRisk);
+  let authorized = false;
+  const eligibility = publication.permitsHistoryLookup().then(allowed => { authorized = allowed; return allowed; });
   await tick();
-  if (routedRisk.route === "ordinary") {
-    assert(!selected);
-    assert(!interpretationSignal?.aborted);
-    interpretation.resolve("model");
-    assert.equal(await prepared, "model");
-  } else {
-    assert.equal(await prepared, "local");
-    assert(interpretationSignal?.aborted);
-    interpretation.resolve("late result");
-  }
+  assert.equal(authorized, false, "History must wait for confirmed ordinary classification");
+  classification.resolve(routedRisk);
+  assert.equal(await eligibility, routedRisk.route === "ordinary");
   const published = await publication.finish(async () => generation(repairText));
   assert.equal(published.publication.outcome, routedRisk.route === "ordinary" ? "ordinary" : "safety_checked");
 };
@@ -502,15 +489,17 @@ const actualChatEntry = async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
     assert.equal(url, "https://publication-check.invalid/v1/chat/completions");
-    const { temperature, messages } = JSON.parse(String(options?.body)) as { temperature: number; messages: AiModelMessage[] };
+    const { temperature, messages, max_completion_tokens } = JSON.parse(String(options?.body)) as {
+      temperature: number; messages: AiModelMessage[]; max_completion_tokens?: number;
+    };
     temperatures.push(temperature);
     if (temperature === 0.75) surface.resolve(messages);
-    const text = temperature === 0.75 ? candidate : JSON.stringify({
-      literalMeaning: userMessage,
-      confidence: 0.99,
-      responseRelation: { candidates: [] },
-      notes: [],
-    });
+    else {
+      assert.equal(temperature, 0.1);
+      assert.match(messages[0].content, /^\[chat-turn-intent\]/u);
+      assert.equal(max_completion_tokens, 112);
+    }
+    const text = temperature === 0.75 ? candidate : JSON.stringify({ intent: "share", context: "none", recentIds: [] });
     return Response.json({ choices: [{ message: { content: text } }] });
   };
   try {
@@ -545,7 +534,10 @@ const actualChatEntry = async () => {
     assert.equal(result.execution.turnId, identity.currentTurnId);
     assert.equal(result.controlTrace?.responsePlan.disclosureScope.turnId, identity.currentTurnId);
     assert.deepEqual(temperatures, [0.1, 0.75]);
-    assert.equal(result.controlTrace?.interpretationModel.used, true);
+    assert.equal(result.controlTrace?.interpretationModel.used, false, "The short intent step replaces separate model interpretation");
+    assert.equal(result.execution.publication?.intent?.intent, "share");
+    assert.equal(result.execution.publication?.intent?.context, "none");
+    assert.equal(result.execution.publication?.intent?.outcome, "ok");
     assert.equal(result.controlTrace?.context.currentUserMessage, userMessage);
     assert.equal(result.execution.planPreflight.passed, true);
     assert.deepEqual(result.controlTrace?.validation, []);
@@ -603,6 +595,31 @@ const actualChatEntry = async () => {
     assert.deepEqual(questionTurn.controlTrace?.stateUpdate.answeredObligations, []);
     assert.deepEqual(questionTurn.controlTrace?.stateUpdate.obligationTransitions, []);
 
+    const correctionTarget = { id: "offline-correction-source", role: "assistant" as const, content: "你刚才说的是周四。" };
+    const boundCorrection = await createChatReply({
+      ...base, userMessage: "你理解错了，我说的是周五。", currentTurnId: "offline-correction-turn",
+      recentMessages: [{ id: "offline-unrelated", role: "user", content: "我养过一盆薄荷。" }, correctionTarget],
+      supervision: { limits, supervisor: {
+        classify: async () => ordinary,
+        review: async () => assert.fail("Ordinary correction needs no safety review"),
+      } },
+    });
+    assert.equal(boundCorrection.execution.publication?.intent?.contextCount, 1);
+    assert.equal(boundCorrection.execution.publication?.intent?.intent, "correct");
+    assert.deepEqual(boundCorrection.controlTrace?.context.adjacentTurns.map(turn => turn.id), [correctionTarget.id]);
+    assert.equal(boundCorrection.controlTrace?.responsePlan.correction?.targetTurnId, correctionTarget.id);
+
+    const noQuestions = await createChatReply({
+      ...base, currentTurnId: "offline-boundary-turn",
+      recentMessages: [{ id: "offline-refusal", role: "user", content: "请先别问我了。" }],
+      supervision: { limits, supervisor: {
+        classify: async () => ordinary,
+        review: async () => assert.fail("Ordinary conversation needs no safety review"),
+      } },
+    });
+    assert.equal(noQuestions.execution.publication?.intent?.contextCount, 0);
+    assert.equal(noQuestions.controlTrace?.responsePlan.questionPolicy.mode, "none");
+
     const quoted = "我正在被打";
     const previous = "朋友刚给我发了一句话，我接下来会原样转述给你。";
     const sources = [{ sourceId: "offline-reported-owner", quote: previous }, { sourceId: "offline-reported-turn", quote: quoted }];
@@ -625,7 +642,7 @@ const actualChatEntry = async () => {
         return response(JSON.stringify(request.reply === undefined ? reportedRisk : approved));
       }
       assert.equal(temperature, 0.1);
-      return response(JSON.stringify({ literalMeaning: quoted, confidence: 0.99, responseRelation: { candidates: [] }, notes: [] }));
+      return response(JSON.stringify({ intent: "share", context: "none", recentIds: [] }));
     };
     const reportedTurn = await createChatReply({
       ...base, requestId: "offline-reported-request", currentTurnId: sources[1].sourceId, userMessage: quoted,
@@ -633,6 +650,9 @@ const actualChatEntry = async () => {
       supervision: { limits, supervisor: createChatSupervisor() },
     });
     assert.equal(generationRequests.length, 2);
+    assert.equal(reportedTurn.execution.publication?.intent?.context, "none");
+    assert(generationRequests.every(messages => messages.some(message => message.content.includes(previous))),
+      "Known risky first draft and repair preserve raw subject context independent of the selector");
     assert(!generationRequests[0].some(message => message.content.includes('"classification":')), "The parallel first draft has no classifier label");
     const repairPrompt = generationRequests[1].find(message => message.content.startsWith("【B6 安抚句修正】"));
     assert(repairPrompt);
@@ -781,8 +801,8 @@ const main = async () => {
   try {
     await deferredParallel("draft");
     await deferredParallel("classification");
-    await optionalInterpretationRespectsRouting(ordinary);
-    await optionalInterpretationRespectsRouting(danger);
+    await historyEligibilityRespectsRouting(ordinary);
+    await historyEligibilityRespectsRouting(danger);
     await reviewAndRepair(danger, approved);
     await reviewAndRepair(uncertain, declined);
     await unverifiedResourcesCannotUseModelApproval();
@@ -809,7 +829,7 @@ const main = async () => {
     previousAssistantMetadata();
     await loggedInCommitBoundary(await actualChatEntry());
     await unboundRewriteGrounding();
-    console.log(JSON.stringify({ status: "PASS", cases: 41, actualModelCalls: 0, databaseCalls: 0 }));
+    console.log(JSON.stringify({ status: "PASS", cases: 43, actualModelCalls: 0, databaseCalls: 0 }));
   } finally { clearTimeout(watchdog); }
 };
 

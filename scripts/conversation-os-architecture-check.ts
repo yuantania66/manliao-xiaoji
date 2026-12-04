@@ -6,6 +6,7 @@ const ROOTS = ["app", "services", "conversation-os"];
 const NOTE_WARM_COPY_OWNER = "services/notes/noteWarmCopyService.ts";
 const ALLOWED_LLM_CALL_FILES = new Set([
   "services/ai/aiService.ts",
+  "services/ai/chatIntentService.ts",
   "services/ai/turnInterpretationAdapter.ts",
   "services/helping/hillHelpingDecisionService.ts",
   "services/ai/proactiveGreeting.ts",
@@ -69,6 +70,12 @@ assert(
     !/\b(?:createResponsePlan|generateChatReply|prisma)\b/u.test(chatSupervision),
   "Supervision classifies the input and reviews a nonordinary draft through Qwen without taking over Planning, Surface or persistence."
 );
+
+const chatIntent = readFileSync("services/ai/chatIntentService.ts", "utf8");
+assert.equal((chatIntent.match(/\bcallModel\s*\(/gu) ?? []).length, 1,
+  "Intent and context selection use one bounded provider call.");
+assert(!/\b(?:createResponsePlan|generateChatReply|prisma)\b/u.test(chatIntent),
+  "Intent selection must leave planning, reply generation, and source access to their owners.");
 
 const chatSafetyRepeatedCheck = readFileSync("services/ai/chatSafety.ts", "utf8");
 assert.equal(

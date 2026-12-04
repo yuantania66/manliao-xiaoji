@@ -266,6 +266,7 @@ export const callModel = async ({
   temperature = 0.7,
   responseFormat,
   egressResponseKind,
+  maxCompletionTokens,
   signal: externalSignal,
 }: {
   messages: AiModelMessage[];
@@ -273,6 +274,7 @@ export const callModel = async ({
   temperature?: number;
   responseFormat?: "json_object";
   egressResponseKind?: EgressResponseKind;
+  maxCompletionTokens?: number;
   signal?: AbortSignal;
 }): Promise<AiProviderResponse & { egressDiagnosticText?: string }> => {
   if (externalSignal?.aborted) throw new ModelCallCancelledError();
@@ -352,7 +354,9 @@ export const callModel = async ({
                 blockRedirects: budgetEnabled,
                 extraBody: {
                   enable_thinking: false,
-                  ...(budgetEnabled ? { max_completion_tokens: STAGING_OUTPUT_TOKEN_LIMIT } : {}),
+                  ...(budgetEnabled
+                    ? { max_completion_tokens: Math.min(maxCompletionTokens ?? STAGING_OUTPUT_TOKEN_LIMIT, STAGING_OUTPUT_TOKEN_LIMIT) }
+                    : maxCompletionTokens === undefined ? {} : { max_completion_tokens: maxCompletionTokens }),
                   ...(responseFormat === "json_object" && !model.startsWith("qwen3.7-")
                     ? { response_format: { type: "json_object" } }
                     : {}),

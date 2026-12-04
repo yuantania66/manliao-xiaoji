@@ -1,4 +1,5 @@
 import { AppError } from "@/lib/errors";
+import type { HistoricalOriginal } from "./chatIntentService";
 
 import {
   buildChatPrompt,
@@ -34,6 +35,7 @@ export const generateChatReply = async ({
   responsePlan,
   evaluationAdapter,
   responsePlanRegenerateConstraint = null,
+  historicalOriginal,
   loadApprovedReplyAdvice,
   inspectExternalPrompt,
   signal,
@@ -46,6 +48,7 @@ export const generateChatReply = async ({
   responsePlan: ResponsePlan;
   evaluationAdapter?: ChatPromptEvaluationAdapter | null;
   responsePlanRegenerateConstraint?: string | null;
+  historicalOriginal?: HistoricalOriginal | null;
   loadApprovedReplyAdvice?: () => Promise<string | null>;
   inspectExternalPrompt?: (input: { stage: "surface_realization"; messages: AiModelMessage[] }) => void | Promise<void>;
   signal?: AbortSignal;
@@ -59,6 +62,7 @@ export const generateChatReply = async ({
     responsePlan,
     evaluationAdapter,
     semanticEvidenceRegenerateConstraint: responsePlanRegenerateConstraint,
+    historicalOriginal,
   });
   let messages = prompt.messages;
   let sentAdvice: string | null = null;

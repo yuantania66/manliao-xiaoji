@@ -1,6 +1,7 @@
 import {
   HypothesisCategory,
   HypothesisStatus,
+  type Prisma,
   UnderstandingGraphEdgeType,
   UnderstandingGraphNodeType,
 } from "@prisma/client";
@@ -8,6 +9,9 @@ import {
 import { prisma } from "@/lib/prisma";
 
 import { UnderstandingExtraction } from "./understandingTypes";
+
+type HypothesisDb = Pick<Prisma.TransactionClient,
+  "fact" | "hypothesis" | "understandingGraphNode" | "understandingGraphEdge">;
 
 type WrittenFact = {
   id: string;
@@ -21,7 +25,7 @@ const jsonIds = (value: unknown): string[] =>
 
 const mergeIds = (current: unknown, next: string[]) => [...new Set([...jsonIds(current), ...next])];
 
-const upsertHypothesis = async ({
+const upsertHypothesis = async (db: HypothesisDb, {
   userId,
   hypothesisText,
   category,
@@ -38,7 +42,7 @@ const upsertHypothesis = async ({
   confidenceDelta: number;
   maxConfidence: number;
 }) => {
-  const existing = await prisma.hypothesis.findFirst({
+  const existing = await db.hypothesis.findFirst({
     where: {
       userId,
       hypothesisText,
@@ -47,7 +51,7 @@ const upsertHypothesis = async ({
   });
 
   if (!existing) {
-    return prisma.hypothesis.create({
+    return db.hypothesis.create({
       data: {
         userId,
         hypothesisText,
@@ -68,7 +72,7 @@ const upsertHypothesis = async ({
     maxConfidence
   );
 
-  return prisma.hypothesis.update({
+  return db.hypothesis.update({
     where: { id: existing.id },
     data: {
       confidence: nextConfidence,
@@ -79,7 +83,7 @@ const upsertHypothesis = async ({
   });
 };
 
-const findOrCreateNode = async ({
+const findOrCreateNode = async (db: HypothesisDb, {
   userId,
   type,
   label,
@@ -90,7 +94,7 @@ const findOrCreateNode = async ({
   label: string;
   refId?: string | null;
 }) => {
-  const existing = await prisma.understandingGraphNode.findFirst({
+  const existing = await db.understandingGraphNode.findFirst({
     where: {
       userId,
       type,
@@ -100,7 +104,7 @@ const findOrCreateNode = async ({
   });
   if (existing) return existing;
 
-  return prisma.understandingGraphNode.create({
+  return db.understandingGraphNode.create({
     data: {
       userId,
       type,
@@ -110,7 +114,7 @@ const findOrCreateNode = async ({
   });
 };
 
-const createEdgeIfMissing = async ({
+const createEdgeIfMissing = async (db: HypothesisDb, {
   userId,
   fromNodeId,
   toNodeId,
@@ -125,7 +129,7 @@ const createEdgeIfMissing = async ({
   evidenceId?: string;
   weight?: number;
 }) => {
-  const existing = await prisma.understandingGraphEdge.findFirst({
+  const existing = await db.understandingGraphEdge.findFirst({
     where: {
       userId,
       fromNodeId,
@@ -136,7 +140,7 @@ const createEdgeIfMissing = async ({
   });
   if (existing) return existing;
 
-  return prisma.understandingGraphEdge.create({
+  return db.understandingGraphEdge.create({
     data: {
       userId,
       fromNodeId,
@@ -152,10 +156,12 @@ export const updateUnderstandingHypotheses = async ({
   userId,
   extraction,
   writtenFacts,
+  db = prisma,
 }: {
   userId: string;
   extraction: UnderstandingExtraction;
   writtenFacts: WrittenFact[];
+  db?: HypothesisDb;
 }) => {
   const supportIds = writtenFacts.map((fact) => fact.id);
   if (supportIds.length === 0) return;
@@ -169,7 +175,7 @@ export const updateUnderstandingHypotheses = async ({
   const factText = writtenFacts.map((fact) => fact.eventText).join(" ");
 
   if (/讨厌|评价|不喜欢|是不是/.test(interpretationText) && /焦虑|担心/.test(emotionText)) {
-    await upsertHypothesis({
+    await upsertHypothesis(db, {
       userId,
       hypothesisText: "用户可能对他人的回应和评价较敏感，但这只是低置信假设。",
       category: HypothesisCategory.RELATIONSHIP,
@@ -180,13 +186,13 @@ export const updateUnderstandingHypotheses = async ({
   }
 
   if (people.has("妈妈") && /低落|难受|焦虑|担心|烦/.test(emotionText)) {
-    const motherFactCount = await prisma.fact.count({
+    const motherFactCount = await db.fact.count({
       where: {
         userId,
         eventText: { contains: "妈妈" },
       },
     });
-    await upsertHypothesis({
+    await upsertHypothesis(db, {
       userId,
       hypothesisText: "妈妈相关事件可能和用户情绪下降有关，但不能据此下创伤结论。",
       category: HypothesisCategory.FAMILY,
@@ -197,7 +203,7 @@ export const updateUnderstandingHypotheses = async ({
   }
 
   if (topics.has("工作") || /工作|项目|领导|压力/.test(factText)) {
-    await upsertHypothesis({
+    await upsertHypothesis(db, {
       userId,
       hypothesisText: "工作可能是近期压力来源之一。",
       category: HypothesisCategory.WORK,
@@ -208,7 +214,7 @@ export const updateUnderstandingHypotheses = async ({
   }
 
   if (topics.has("恢复") || /运动|跑步|健身|恢复/.test(factText)) {
-    await upsertHypothesis({
+    await upsertHypothesis(db, {
       userId,
       hypothesisText: "运动可能是对用户有效的恢复方式之一。",
       category: HypothesisCategory.RECOVERY,
@@ -217,7 +223,7 @@ export const updateUnderstandingHypotheses = async ({
       maxConfidence: 0.75,
     });
 
-    const workHypothesis = await prisma.hypothesis.findFirst({
+    const workHypothesis = await db.hypothesis.findFirst({
       where: {
         userId,
         hypothesisText: "工作可能是近期压力来源之一。",
@@ -225,7 +231,7 @@ export const updateUnderstandingHypotheses = async ({
       },
     });
     if (workHypothesis) {
-      await prisma.hypothesis.update({
+      await db.hypothesis.update({
         where: { id: workHypothesis.id },
         data: {
           confidence: clamp(workHypothesis.confidence - 0.06, 0.05, 0.65),
@@ -236,7 +242,7 @@ export const updateUnderstandingHypotheses = async ({
   }
 
   for (const fact of writtenFacts) {
-    const eventNode = await findOrCreateNode({
+    const eventNode = await findOrCreateNode(db, {
       userId,
       type: UnderstandingGraphNodeType.EVENT,
       label: fact.eventText.slice(0, 80),
@@ -244,12 +250,12 @@ export const updateUnderstandingHypotheses = async ({
     });
 
     for (const person of extraction.people.slice(0, 6)) {
-      const personNode = await findOrCreateNode({
+      const personNode = await findOrCreateNode(db, {
         userId,
         type: UnderstandingGraphNodeType.PERSON,
         label: person,
       });
-      await createEdgeIfMissing({
+      await createEdgeIfMissing(db, {
         userId,
         fromNodeId: personNode.id,
         toNodeId: eventNode.id,
@@ -259,12 +265,12 @@ export const updateUnderstandingHypotheses = async ({
     }
 
     for (const topic of extraction.topics.slice(0, 6)) {
-      const topicNode = await findOrCreateNode({
+      const topicNode = await findOrCreateNode(db, {
         userId,
         type: UnderstandingGraphNodeType.TOPIC,
         label: topic,
       });
-      await createEdgeIfMissing({
+      await createEdgeIfMissing(db, {
         userId,
         fromNodeId: eventNode.id,
         toNodeId: topicNode.id,
@@ -275,12 +281,12 @@ export const updateUnderstandingHypotheses = async ({
 
     for (const experience of extraction.experiences.slice(0, 4)) {
       if (!experience.emotion) continue;
-      const emotionNode = await findOrCreateNode({
+      const emotionNode = await findOrCreateNode(db, {
         userId,
         type: UnderstandingGraphNodeType.EMOTION,
         label: experience.emotion,
       });
-      await createEdgeIfMissing({
+      await createEdgeIfMissing(db, {
         userId,
         fromNodeId: eventNode.id,
         toNodeId: emotionNode.id,

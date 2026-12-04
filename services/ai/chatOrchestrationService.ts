@@ -1,4 +1,5 @@
 import { generateChatReply } from "./aiService";
+import { formatChatIntentForReply, selectChatIntent, type ChatIntentSelection } from "./chatIntentService";
 import { getAiProvider, isAiProviderConfigured } from "./modelProvider";
 import { resolveRecalledReplySource } from "@/conversation-os/control/recalledReplyAdvice";
 import type { RecalledContext, RecalledEvidence } from "@/conversation-os/control/types";
@@ -118,6 +119,30 @@ type CreateChatReplyInput = {
 
 type ChatReplyFinalSource = AiDebugTrace["route"]["finalSource"];
 
+type PreparedIntent = {
+  selection: ChatIntentSelection;
+  originalRecent: AiConversationMessage[];
+  originalContext: ReturnType<typeof assembleConversationControlContext>;
+  conversationState: ReturnType<typeof determineConversationState>;
+};
+
+const keepExplicitBoundaries = (
+  selection: ChatIntentSelection,
+  context: PreparedIntent["originalContext"],
+): ChatIntentSelection => {
+  if (context.interaction.stopIntent) return {
+    ...selection, recentMessages: [], historicalOriginal: null,
+    trace: { ...selection.trace, intent: "pause", context: "none", contextCount: 0 },
+  };
+  if (!context.correction) return selection;
+  const requiredIds = new Set([context.correction.targetTurnId, context.correction.stillOpenUserIntent?.sourceTurnId]);
+  const recentMessages = context.adjacentTurns.filter(turn => requiredIds.has(turn.id));
+  return {
+    ...selection, recentMessages, historicalOriginal: null,
+    trace: { ...selection.trace, intent: "correct", context: "recent", contextCount: recentMessages.length },
+  };
+};
+
 export type ChatReplyResult = {
   generation: AiGenerationResult;
   generationAttempts: AiGenerationResult[];
@@ -223,7 +248,8 @@ const executeChatReply = async ({
   inspectHelpingPrompt,
   inspectPurposeSubjectOwnershipPrompt,
   inspectExternalPrompt,
-}: CreateChatReplyInput, supervised?: ReturnType<typeof beginChatSupervisedPublication>): Promise<ChatReplyResult> => {
+  preparedIntent,
+}: CreateChatReplyInput & { preparedIntent?: PreparedIntent }, supervised?: ReturnType<typeof beginChatSupervisedPublication>): Promise<ChatReplyResult> => {
   const executionIdentity = createExecutionIdentity({ requestId, turnId: currentTurnId });
   const resolvedTurnId = executionIdentity.turnId;
   const requestStartTransitions: ChatExecutionTrace["transitions"] = retrying
@@ -236,7 +262,7 @@ const executeChatReply = async ({
     throw new Error("Evaluation adapters are restricted to trajectory-eval conversations.");
   }
   const clinicalMemoryContext = createClinicalMemoryContext(understandingContext);
-  const conversationState = determineConversationState({
+  const conversationState = preparedIntent?.conversationState ?? determineConversationState({
     currentUserMessage: userMessage,
     recentMessages,
   });
@@ -372,7 +398,7 @@ const executeChatReply = async ({
     };
   }
 
-  const controlContext = assembleConversationControlContext({
+  const selectedContext = assembleConversationControlContext({
     conversationId,
     currentTurnId: resolvedTurnId,
     userMessage,
@@ -380,6 +406,12 @@ const executeChatReply = async ({
     conversationState,
     episodeMemoryCandidates,
   });
+  const controlContext = preparedIntent ? {
+    ...selectedContext,
+    responsePreferences: preparedIntent.originalContext.responsePreferences,
+    repairSignal: preparedIntent.originalContext.repairSignal,
+    correction: preparedIntent.originalContext.correction,
+  } : selectedContext;
   const deterministicInterpretation = interpretTurnDeterministically(controlContext);
   const history = loadReplyRecall && loadApprovedReplyAdvice && userId !== "anonymous" && !supervised &&
     safetyTriage?.decision.riskLevel === "none" && getAiProvider() === "qwen" && isAiProviderConfigured() &&
@@ -397,19 +429,19 @@ const executeChatReply = async ({
   const enrichInterpretation = (signal?: AbortSignal) => enrichTurnInterpretation(
     controlContext, deterministicInterpretation, inspectExternalPrompt, signal, history,
   );
-  const interpreted = supervised
-    ? await supervised.useOptionalInterpretation(enrichInterpretation, () => ({
+  const interpreted: Awaited<ReturnType<typeof enrichTurnInterpretation>> = preparedIntent
+    ? {
         interpretation: deterministicInterpretation,
         modelUsed: false,
         rawModelOutput: null,
-        modelTrace: { attempted: true, used: false, reason: "Used local interpretation after independent risk routing completed." },
-      }))
+        modelTrace: { attempted: false, used: false, reason: "Supervised turns use the short intent stage before local planning." },
+      }
     : await enrichInterpretation();
   supervised?.signal.throwIfAborted();
   const purposeOwnership = await runPurposeSubjectOwnershipAuthority({
     context: controlContext,
     interpretation: interpreted.interpretation,
-    provider: purposeSubjectOwnershipProvider,
+    provider: preparedIntent ? undefined : purposeSubjectOwnershipProvider,
     inspectPrompt: inspectPurposeSubjectOwnershipPrompt,
   });
   supervised?.signal.throwIfAborted();
@@ -417,7 +449,7 @@ const executeChatReply = async ({
   const responseRelations = new Set(
     interpretation.responseRelation.candidates.map((candidate) => candidate.relation)
   );
-  const memoryRelevant =
+  const memoryRelevant = !preparedIntent &&
     interpretation.directQuestions.length === 0 &&
     !responseRelations.has("yields_initiative") &&
     !responseRelations.has("requests_pause") &&
@@ -443,7 +475,7 @@ const executeChatReply = async ({
   });
   const ordinaryHandoffEnabled = helpingOrdinaryHandoffEnabled ??
     isHillHelpingOrdinaryHandoffEnabled();
-  const shadowEnabled = helpingShadowEnabled ?? isHillHelpingShadowEnabled();
+  const shadowEnabled = !preparedIntent && (helpingShadowEnabled ?? isHillHelpingShadowEnabled());
   const helpingTrace = await runHillHelpingShadow({
     input: helpingInput,
     enabled: ordinaryHandoffEnabled || shadowEnabled,
@@ -670,16 +702,20 @@ const executeChatReply = async ({
     executionPlan: typeof responsePlan,
     signal?: AbortSignal,
     advice?: () => Promise<string | null>,
+    useRawSafetyContext = false,
   ) =>
     generateChatReply({
       conversationId,
       userMessage,
-      recentMessages,
+      recentMessages: useRawSafetyContext && preparedIntent ? preparedIntent.originalRecent : recentMessages,
       memoryContext: null,
       understandingContext: null,
       responsePlan: executionPlan,
       evaluationAdapter,
-      responsePlanRegenerateConstraint: constraint,
+      responsePlanRegenerateConstraint: preparedIntent && !useRawSafetyContext
+        ? [formatChatIntentForReply(preparedIntent.selection.trace), constraint].filter(Boolean).join("\n\n")
+        : constraint,
+      historicalOriginal: useRawSafetyContext ? null : preparedIntent?.selection.historicalOriginal,
       signal,
       ...(advice ? { loadApprovedReplyAdvice: advice } : {}),
       inspectExternalPrompt: inspectExternalPrompt
@@ -690,11 +726,11 @@ const executeChatReply = async ({
   const attemptIds: string[] = [];
   try {
     if (supervised) {
-      const { generation: selected, candidates, publication } = await supervised.finish((signal, repair, safetyOpening) => {
+      const { generation: selected, candidates, publication } = await supervised.finish((signal, repair, safetyOpening, useRawSafetyContext) => {
         const constraint = repair
           ? safetyOpening ? formatSafetyOpeningRewrite(repair, safetyOpening) : formatSafetyRewrite(repair)
           : safetyOpening ?? null;
-        return generateSurface(constraint, responsePlan, signal);
+        return generateSurface(constraint, responsePlan, signal, undefined, useRawSafetyContext);
       });
       const attempts: ChatExecutionTrace["attempts"] = candidates.map((generation, index) => ({
         attemptId: createExecutionIdentity({}).requestId,
@@ -1002,15 +1038,39 @@ export const createChatReply = async (input: CreateChatReplyInput): Promise<Chat
   const supervised = beginChatSupervisedPublication({
     currentTurnId: identity.turnId, currentUserMessage: input.userMessage, recentMessages, recalledContext,
   }, input.supervision);
+  let intent: ChatIntentSelection | undefined;
   try {
-    const result = await supervised.waitForTurn(() => executeChatReply({
-      ...input, recentMessages, requestId: identity.requestId, currentTurnId: identity.turnId, includeDebugTrace: false,
-    }, supervised));
+    const result = await supervised.waitForTurn(async () => {
+      const visibleRecent = recentMessages.filter(message => message.status !== "blocked" && message.role !== "system");
+      const conversationState = determineConversationState({ currentUserMessage: input.userMessage, recentMessages: visibleRecent });
+      const originalContext = assembleConversationControlContext({
+        conversationId: input.conversationId, currentTurnId: identity.turnId, userMessage: input.userMessage,
+        recentMessages: visibleRecent, conversationState,
+      });
+      const selection = await selectChatIntent({
+        turnId: identity.turnId, userMessage: input.userMessage, recentMessages: visibleRecent,
+        signal: supervised.signal, availableMs: supervised.availableBeforeGenerationMs(),
+        loadReplyRecall: input.userId && input.userId !== "anonymous" ? input.loadReplyRecall : undefined,
+        allowHistory: async () => {
+          if (originalContext.interaction.stopIntent || originalContext.repairSignal || !await supervised.permitsHistoryLookup()) return false;
+          const { needsChatSourceLookup } = await import("@/services/understanding/retrievalContextService");
+          return needsChatSourceLookup(input.userMessage, visibleRecent);
+        },
+      });
+      intent = keepExplicitBoundaries(selection, originalContext);
+      return executeChatReply({
+        ...input, requestId: identity.requestId, currentTurnId: identity.turnId, includeDebugTrace: false,
+        recentMessages: intent.recentMessages, understandingContext: null, episodeMemoryCandidates: [],
+        preparedIntent: { selection: intent, originalRecent: recentMessages, originalContext, conversationState },
+      }, supervised);
+    });
     if (!result.execution.publication) result.execution.publication = await supervised.holdBeforeGeneration();
+    if (intent) result.execution.publication.intent = intent.trace;
     return result;
   } catch (error) {
     if (error instanceof ExternalPromptRejectedError) throw error;
     const publication = await supervised.holdBeforeGeneration();
+    if (intent) publication.intent = intent.trace;
     return {
       generation: unavailableSupervisedGeneration(), generationAttempts: [],
       judge: { ...createDisabledJudge("Two-track publication withheld."), passed: false },

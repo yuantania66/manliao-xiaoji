@@ -11,6 +11,7 @@ import { parsePagination, requireNonEmptyString } from "@/lib/validation";
 import { createReviewedChatReply, presentRecoveryApology, presentTerminalChatSupport, recoveryApologyMessageSelect } from "@/services/ai/chatReplyService";
 import { isCommittedPublicationOnly } from "@/services/ai/chatExecutionLifecycle";
 import { startChatSupervision } from "@/services/ai/chatSupervisionPreview";
+import { enrichCommittedChatTurn } from "@/services/chat/chatPostReplyMemory";
 import { ensureProactiveChatGreeting } from "@/services/chat/proactiveGreetingService";
 import { extractExperienceFromChatMessage } from "@/services/experience/experienceExtractorService";
 import { createRawMemoryFromChatMessage } from "@/services/memory/rawMemoryService";
@@ -442,26 +443,25 @@ export async function POST(
       console.error("raw memory chat message write failed", error);
     });
 
-    const understandingExtraction = await extractUnderstandingFromMessage({
+    const understandingExtraction = supervision ? null : await extractUnderstandingFromMessage({
       userId: user.id,
       sourceType: "chat",
       sourceId: message.id,
       content,
       createdAt: message.createdAt,
       recentMessages: serializedRecentMessages,
-      signal: supervision?.signal,
     });
-    const baseUnderstandingContext = await buildStructuredRagContext({
+    const baseUnderstandingContext = understandingExtraction ? await buildStructuredRagContext({
       userId: user.id,
       extraction: understandingExtraction,
       currentMessage: content,
       now: message.createdAt,
-    });
-    const understandingContext = await maybeMergeMemoryV2ResponseContext({
+    }) : null;
+    const understandingContext = baseUnderstandingContext ? await maybeMergeMemoryV2ResponseContext({
       userId: user.id,
       v1Context: baseUnderstandingContext,
-    });
-    const episodeMemoryCandidates = await retrieveRelevantEpisodeMemories({
+    }) : null;
+    const episodeMemoryCandidates = understandingExtraction ? await retrieveRelevantEpisodeMemories({
       userId: user.id,
       currentSessionId: sessionId,
       currentMessage: content,
@@ -469,7 +469,7 @@ export async function POST(
     }).catch((error) => {
       console.error("episode memory retrieval failed", error);
       return [];
-    });
+    }) : [];
 
     const reviewedReply = await createReviewedChatReply({
       userId: user.id,
@@ -485,7 +485,7 @@ export async function POST(
       supervision: supervision?.options,
     });
 
-    const writtenUnderstanding = userMessageCreated ? await writeUnderstandingExtraction({
+    const writtenUnderstanding = userMessageCreated && understandingExtraction ? await writeUnderstandingExtraction({
       userId: user.id,
       sourceType: "chat",
       sourceId: message.id,
@@ -496,7 +496,7 @@ export async function POST(
       return null;
     }) : null;
 
-    if (writtenUnderstanding) {
+    if (writtenUnderstanding && understandingExtraction) {
       await updateUnderstandingHypotheses({
         userId: user.id,
         extraction: understandingExtraction,
@@ -506,13 +506,12 @@ export async function POST(
       });
     }
 
-    if (userMessageCreated) await extractExperienceFromChatMessage({
+    if (userMessageCreated && !supervision) await extractExperienceFromChatMessage({
       userId: user.id,
       sessionId,
       messageId: message.id,
       content,
       createdAt: message.createdAt,
-      signal: supervision?.signal,
     }).catch((error) => {
       console.error("experience extraction failed", error);
     });
@@ -550,6 +549,11 @@ export async function POST(
     }
 
     after(async () => {
+      if (supervision && userMessageCreated) {
+        await enrichCommittedChatTurn({ userId: user.id, sessionId, messageId: message.id }).catch((error) => {
+          console.error("chat memory enrichment failed after reply", error);
+        });
+      }
       try {
         await refreshEpisodeSummaryForSession({ userId: user.id, sessionId });
       } catch (error) {

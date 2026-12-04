@@ -362,18 +362,20 @@ export const writeUnderstandingExtraction = async ({
   sourceId,
   createdAt,
   extraction,
+  db = prisma,
 }: {
   userId: string;
   sourceType: UnderstandingSourceTypeValue;
   sourceId: string;
   createdAt: Date;
   extraction: UnderstandingExtraction;
+  db?: Pick<Prisma.TransactionClient, "fact" | "experienceSlice" | "interpretation">;
 }) => {
   const source = toSourceType(sourceType);
   const createdFacts = [] as { id: string; eventText: string }[];
 
   for (const fact of extraction.facts.slice(0, 4)) {
-    const created = await prisma.fact.create({
+    const created = await db.fact.create({
       data: {
         userId,
         sourceType: source,
@@ -392,7 +394,7 @@ export const writeUnderstandingExtraction = async ({
 
   for (const experience of extraction.experiences.slice(0, 5)) {
     const event = findMatchingFact(createdFacts, experience.eventText);
-    await prisma.experienceSlice.create({
+    await db.experienceSlice.create({
       data: {
         userId,
         sourceType: source,
@@ -413,7 +415,7 @@ export const writeUnderstandingExtraction = async ({
   for (const interpretation of extraction.interpretations.slice(0, 4)) {
     const event = findMatchingFact(createdFacts, interpretation.eventText);
     if (!event) continue;
-    await prisma.interpretation.create({
+    await db.interpretation.create({
       data: {
         userId,
         eventId: event.id,
