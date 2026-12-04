@@ -35,7 +35,7 @@ export const generateChatReply = async ({
   responsePlan,
   evaluationAdapter,
   responsePlanRegenerateConstraint = null,
-  historicalOriginal,
+  historicalOriginals,
   loadApprovedReplyAdvice,
   inspectExternalPrompt,
   signal,
@@ -48,7 +48,7 @@ export const generateChatReply = async ({
   responsePlan: ResponsePlan;
   evaluationAdapter?: ChatPromptEvaluationAdapter | null;
   responsePlanRegenerateConstraint?: string | null;
-  historicalOriginal?: HistoricalOriginal | null;
+  historicalOriginals?: HistoricalOriginal[];
   loadApprovedReplyAdvice?: () => Promise<string | null>;
   inspectExternalPrompt?: (input: { stage: "surface_realization"; messages: AiModelMessage[] }) => void | Promise<void>;
   signal?: AbortSignal;
@@ -62,7 +62,7 @@ export const generateChatReply = async ({
     responsePlan,
     evaluationAdapter,
     semanticEvidenceRegenerateConstraint: responsePlanRegenerateConstraint,
-    historicalOriginal,
+    historicalOriginals,
   });
   let messages = prompt.messages;
   let sentAdvice: string | null = null;

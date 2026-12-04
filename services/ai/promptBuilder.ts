@@ -668,7 +668,7 @@ export const buildChatPrompt = ({
   clinicalPlan,
   evaluationAdapter,
   semanticEvidenceRegenerateConstraint,
-  historicalOriginal,
+  historicalOriginals = [],
   responsePlan,
 }: {
   userMessage: string;
@@ -680,7 +680,7 @@ export const buildChatPrompt = ({
   clinicalPlan?: ClinicalPlan | null;
   evaluationAdapter?: ChatPromptEvaluationAdapter | null;
   semanticEvidenceRegenerateConstraint?: string | null;
-  historicalOriginal?: import("./chatIntentService").HistoricalOriginal | null;
+  historicalOriginals?: import("./chatIntentService").HistoricalOriginal[];
   responsePlan?: ResponsePlan | null;
 }): { messages: AiModelMessage[]; meta: AiPromptMeta } => {
   const scopedRecentMessages = scopeHistoryForResponsePlan({
@@ -763,9 +763,10 @@ export const buildChatPrompt = ({
         ]
       : []),
     ...included,
-    { role: "user", content: historicalOriginal
-      ? JSON.stringify({ currentUserMessage: userMessage, historicalOriginal })
-      : userMessage },
+    { role: "user", content: historicalOriginals.length === 0 ? userMessage : JSON.stringify({
+      currentUserMessage: userMessage,
+      ...(historicalOriginals.length === 1 ? { historicalOriginal: historicalOriginals[0] } : { historicalCandidates: historicalOriginals }),
+    }) },
   ];
 
   return {

@@ -623,6 +623,13 @@ export const createReviewedChatReply = async ({
       execution: ChatExecutionTrace;
     }
 > => {
+  const loadHistory = currentTurnId && currentTurnCreatedAt ? async (historyAnchor?: string) => (
+    await buildConversationRetrievalContext({
+      userId, sessionId,
+      currentMessage: { id: currentTurnId, content: userMessage, createdAt: currentTurnCreatedAt },
+      recentMessages, historyAnchor,
+    })
+  ).recalledContext : undefined;
   const reply = await createChatReply({
     conversationId: sessionId,
     currentTurnId,
@@ -631,12 +638,9 @@ export const createReviewedChatReply = async ({
     userMessage,
     recentMessages,
     loadMemoryContext: () => loadMemoryContext({ userId, sessionId }),
-    ...(currentTurnId && currentTurnCreatedAt && needsChatSourceLookup(userMessage, recentMessages) ? {
-      loadReplyRecall: async () => (await buildConversationRetrievalContext({
-        userId, sessionId,
-        currentMessage: { id: currentTurnId, content: userMessage, createdAt: currentTurnCreatedAt },
-        recentMessages,
-      })).recalledContext,
+    ...(supervision ? { loadIntentHistory: loadHistory } : {}),
+    ...(!supervision && loadHistory && needsChatSourceLookup(userMessage, recentMessages) ? {
+      loadReplyRecall: loadHistory,
       loadApprovedReplyAdvice: (source) => readApprovedChatReplyAdviceForSource({ userId, ...source }),
     } : {}),
     understandingContext,

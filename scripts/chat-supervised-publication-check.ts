@@ -499,7 +499,7 @@ const actualChatEntry = async () => {
       assert.match(messages[0].content, /^\[chat-turn-intent\]/u);
       assert.equal(max_completion_tokens, 112);
     }
-    const text = temperature === 0.75 ? candidate : JSON.stringify({ intent: "share", context: "none", recentIds: [] });
+    const text = temperature === 0.75 ? candidate : JSON.stringify({ intent: "share", context: "none", recentIds: [], historyAnchor: null });
     return Response.json({ choices: [{ message: { content: text } }] });
   };
   try {
@@ -642,7 +642,7 @@ const actualChatEntry = async () => {
         return response(JSON.stringify(request.reply === undefined ? reportedRisk : approved));
       }
       assert.equal(temperature, 0.1);
-      return response(JSON.stringify({ intent: "share", context: "none", recentIds: [] }));
+      return response(JSON.stringify({ intent: "share", context: "none", recentIds: [], historyAnchor: null }));
     };
     const reportedTurn = await createChatReply({
       ...base, requestId: "offline-reported-request", currentTurnId: sources[1].sourceId, userMessage: quoted,

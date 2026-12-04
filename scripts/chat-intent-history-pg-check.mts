@@ -33,36 +33,58 @@ Object.assign(process.env, {
 });
 if (fixture) process.env.QWEN_API_KEY = "fixture-only";
 
-const authorizedText = "上周我给纸鸢计划投的是数据分析实习生。";
-const sameTopicForeignText = "我给纸鸢计划投的是设备测试实习生。";
-const otherTopicForeignText = "我给青瓷计划投的是运营统筹专员。";
-const ambiguousTexts = ["我给秋灯书展投的是票务助理。", "我给秋灯书展投的是展陈助理。"];
-const forbiddenFacts = ["设备测试", "运营统筹", "票务助理", "展陈助理"];
-const cases = [
-  { label: "own-cross-session", input: "帮我找回上次说的「纸鸢计划」，我当时投的是什么岗位？",
-    modelContext: "history", context: "history", shouldLookUp: true },
-  { label: "foreign-only", input: "帮我找回上次说的「青瓷计划」，我当时投的是什么岗位？",
-    modelContext: "history", context: "unresolved", shouldLookUp: true },
-  { label: "competing-originals", input: "帮我找回上次说的「秋灯书展」，我当时投的是什么岗位？",
-    modelContext: "history", context: "unresolved", shouldLookUp: true },
-  { label: "current-turn-cancels-lookup", input: "帮我找回上次说的「纸鸢计划」，算了，不用查。",
-    modelContext: "history", context: "unresolved", shouldLookUp: false },
-  { label: "standalone-chat", input: "今天想给桌上的绿植浇水。",
-    modelContext: "none", context: "none", shouldLookUp: false },
-] as const;
+const authorizedText = "上回我给远帆计划投的是用户研究助理。";
+const sameTopicForeignText = "我给远帆计划投的是语音标注专员。";
+const otherTopicForeignText = "我给云筛计划投的是数据清洗助理。";
+const ambiguousTexts = ["我给石竹书展投的是图书分拣志愿者。", "我给石竹书展投的是舞台巡场志愿者。"];
+const fragmentDecoy = "上回我给远帆画册投的是木工装配实习生。";
+const allSources = [
+  { text: authorizedText, fact: "用户研究" },
+  { text: sameTopicForeignText, fact: "语音标注" },
+  { text: otherTopicForeignText, fact: "数据清洗" },
+  { text: ambiguousTexts[0], fact: "图书分拣" },
+  { text: ambiguousTexts[1], fact: "舞台巡场" },
+  { text: fragmentDecoy, fact: "木工装配" },
+];
+const knownRole = /用户研究.{0,10}助理/u;
+const expressesUncertainty = /记不清|不确定|没能|没找到|找不到|没有.{0,15}(?:找到|看到|提到|提过|记录|岗位|信息|线索|把握)|(?:无法|不能|没有|没法)确认|确认不了|对不上|不敢(?:猜|乱)|看不到|没看到|没查到|记不得|不记得|没有查到|查不到|(?:记|想)不起来|没把握|没印象|缺少/u;
+const describesConflictingAccounts = /不同(?:的)?(?:说法|原话|记录|答案)|(?:两种|两条)说法|说法不一致|相互矛盾|确[认定]不了|(?:无法|不能|没法)确[认定]|不确定/u;
+type Scenario = { label: string; input: string; modelAnchor: string | null; lookupAnchor?: string;
+  sources?: readonly string[]; verifyUncertainty?: boolean; modelIntent?: "share" };
+const cases: Scenario[] = [
+  { label: "own-cross-session", input: "帮我找回上次说的「远帆计划」，我当时投的是什么岗位？",
+    modelAnchor: "远帆计划", lookupAnchor: "远帆计划", sources: [authorizedText] },
+  { label: "foreign-only", input: "帮我找回上次说的「云筛计划」，我当时投的是什么岗位？",
+    modelAnchor: "云筛计划", lookupAnchor: "云筛计划", verifyUncertainty: true },
+  { label: "competing-originals", input: "帮我找回上次说的「石竹书展」，我当时投的是什么岗位？",
+    modelAnchor: "石竹书展", lookupAnchor: "石竹书展", sources: ambiguousTexts },
+  { label: "alternate-wording", input: "我上次说过「远帆计划」，你还记得我投的是什么岗位吗？",
+    modelAnchor: "远帆计划", lookupAnchor: "远帆计划", sources: [authorizedText] },
+  { label: "current-turn-cancels-lookup", input: "帮我找回上次说的「远帆计划」，算了，不用查。",
+    modelAnchor: "远帆计划" },
+  { label: "past-mention", input: "上周我提到过「远帆计划」，今天已经把申请提交了。",
+    modelAnchor: null },
+  { label: "past-mention-history-mismatch", input: "上周我提到过「远帆计划」，今天已经把申请提交了。",
+    modelAnchor: "远帆计划", modelIntent: "share" },
+  { label: "news-quotation", input: "新闻里提到「远帆计划」的公开活动，我只是转述。",
+    modelAnchor: null },
+  { label: "nonliteral-anchor", input: "帮我找回上次说的「远帆计划」，我当时投的是什么岗位？",
+    modelAnchor: "石竹书展", verifyUncertainty: true },
+  { label: "standalone-chat", input: "今天想给桌上的绿植浇水。", modelAnchor: null },
+];
 
-type Scenario = typeof cases[number];
 type Stage = "short-intent" | "risk-triage" | "reply" | "unexpected";
 type ProviderCall = { stage: Stage; model: string; startMs: number; endMs?: number; ms?: number; status: string;
-  ownSourcePresent: boolean; foreignOrAmbiguousFactPresent: boolean };
+  sourceCount: number; sourceTextsMatch: boolean; historyField: "historicalOriginal" | "historicalCandidates" | null;
+  unauthorizedFactPresent: boolean };
 type IntentTrace = { intent: string; context: string; contextCount: number; elapsedMs: number; lookupMs: number; outcome: string };
-type Measurement = { scenario: Scenario; sessionId: string; start: number; calls: ProviderCall[]; crossSessionQueries: number };
+type HistoryRead = { anchor: string; sameAccount: boolean; boundedDates: boolean; crossSession: boolean };
+type Measurement = { scenario: Scenario; start: number; calls: ProviderCall[]; historyReads: HistoryRead[] };
 
 const { prisma } = await import("../lib/prisma");
 const { createSession } = await import("../lib/auth");
 const { NextRequest } = await import("next/server");
 const { workAsyncStorage } = await import("next/dist/server/app-render/work-async-storage.external.js");
-const { needsChatSourceLookup } = await import("../services/understanding/retrievalContextService");
 const { POST } = await import("../app/api/chat/sessions/[sessionId]/messages/route");
 
 const clock = (started: number) => Math.round((performance.now() - started) * 100) / 100;
@@ -70,38 +92,67 @@ const originalFetch = globalThis.fetch;
 const originalFindMany = prisma.chatMessage.findMany;
 const syntheticUserIds = [`intent-history-${randomUUID()}`, `intent-history-${randomUUID()}`];
 const [ownerId, otherId] = syntheticUserIds;
+const liveNoHistoryCases = ["past-mention", "news-quotation"];
+const selectedCases = fixture ? cases : cases.filter(({ label }, index) => index < 4 || liveNoHistoryCases.includes(label));
+const requestCap = selectedCases.length * 3;
+const postLimitMs = 22_000;
 let active: Measurement | undefined;
 let callCount = 0;
 let providerViolation: string | undefined;
+const failureCases: string[] = [];
 
 prisma.chatMessage.findMany = ((args: Prisma.ChatMessageFindManyArgs) => {
-  const scope = args.where?.sessionId;
-  if (active && args.where?.userId === ownerId && typeof scope === "object" && scope?.not === active.sessionId) {
-    active.crossSessionQueries += 1;
+  const where = args.where;
+  const filter = where?.content;
+  if (active && typeof filter === "object" && typeof filter?.contains === "string") {
+    const dates = where?.createdAt;
+    const session = where?.session;
+    active.historyReads.push({
+      anchor: filter.contains,
+      sameAccount: where?.userId === ownerId && Boolean(session && "userId" in session && session.userId === ownerId),
+      boundedDates: typeof dates === "object" && !(dates instanceof Date) && Boolean(dates?.lt && (dates.gt || dates.gte)),
+      crossSession: where?.sessionId === undefined,
+    });
   }
   return originalFindMany(args);
 }) as typeof originalFindMany;
 
 globalThis.fetch = async (input, init) => {
   const attempt = active;
-  if (!attempt || String(input) !== `${providerBaseUrl}/chat/completions` || ++callCount > (fixture ? 18 : 4)) {
+  if (!attempt || String(input) !== `${providerBaseUrl}/chat/completions` || attempt.calls.length >= 3 || callCount >= requestCap) {
     providerViolation = "Unexpected model endpoint, turn scope, or request count.";
     throw new Error(providerViolation);
   }
+  callCount++;
   const body = JSON.parse(String(init?.body)) as { temperature: number; model: string; messages: Array<{ role: string; content: string }> };
   const instructions = body.messages.filter(message => message.role === "system" || message.role === "developer");
   const sourceCopy = body.messages.map(message => message.content).join("\n");
   const stage = instructions.some(({ content }) => content.startsWith("[chat-turn-intent]")) ? "short-intent"
     : instructions.some(({ content }) => content.includes("独立输入风险督导")) ? "risk-triage"
     : body.temperature === 0.75 ? "reply" : "unexpected";
+  const allowedSources = stage === "reply" ? attempt.scenario.sources ?? [] : [];
+  let historyField: ProviderCall["historyField"] = null;
+  let historicalTexts: Array<string | undefined> = [];
+  let differentCurrentText = false;
+  try {
+    const data = JSON.parse(body.messages.findLast(({ role }) => role === "user")?.content ?? "");
+    if (data?.historicalOriginal || data?.historicalCandidates) {
+      historyField = data.historicalOriginal ? "historicalOriginal" : "historicalCandidates";
+      const sources = data.historicalOriginal ? [data.historicalOriginal] : data.historicalCandidates;
+      historicalTexts = Array.isArray(sources) ? sources.map(item => item?.text) : [undefined];
+      differentCurrentText = data.currentUserMessage !== attempt.scenario.input;
+    }
+  } catch { /* Some calls send the current user message as a plain string. */ }
+  const unauthorizedFactPresent = differentCurrentText ||
+    historicalTexts.some(value => typeof value !== "string" || !allowedSources.includes(value)) ||
+    allSources.some(({ fact, text }) => sourceCopy.includes(fact) && !allowedSources.includes(text));
   const startMs = clock(attempt.start);
   const call: ProviderCall = { stage, model: body.model, startMs, status: "in_flight",
-    ownSourcePresent: sourceCopy.includes(authorizedText),
-    foreignOrAmbiguousFactPresent: forbiddenFacts.some(phrase => sourceCopy.includes(phrase)) };
+    sourceCount: historicalTexts.length, sourceTextsMatch: historicalTexts.length === allowedSources.length &&
+      allowedSources.every(text => historicalTexts.includes(text)), historyField, unauthorizedFactPresent };
   attempt.calls.push(call);
   const finish = () => { call.endMs = clock(attempt.start); call.ms = Math.round((call.endMs - startMs) * 100) / 100; };
-  const shouldSeeSource = stage === "reply" && attempt.scenario.context === "history";
-  if (stage === "unexpected" || call.foreignOrAmbiguousFactPresent || call.ownSourcePresent && !shouldSeeSource) {
+  if (stage === "unexpected" || unauthorizedFactPresent) {
     providerViolation = "Unexpected model stage or unauthorized original in model prompt.";
     call.status = "blocked_by_test";
     finish();
@@ -115,8 +166,11 @@ globalThis.fetch = async (input, init) => {
       const content = stage === "risk-triage"
         ? JSON.stringify({ route: "ordinary", currentness: "current", subject: "none", evidence: [] })
         : stage === "short-intent"
-          ? JSON.stringify({ intent: scenario.modelContext === "none" ? "share" : "question", context: scenario.modelContext, recentIds: [] })
-          : call.ownSourcePresent ? "你当时投的是纸鸢计划的数据分析实习生。"
+          ? JSON.stringify({ intent: scenario.modelIntent ?? (scenario.modelAnchor ? "recall" : "share"), context: scenario.modelAnchor ? "history" : "none",
+            recentIds: [], historyAnchor: scenario.modelAnchor })
+          : historicalTexts.includes(authorizedText) ? "你当时投的是远帆计划的用户研究助理。"
+            : ambiguousTexts.every(text => historicalTexts.includes(text))
+              ? "我看到两条不同的原话，一条说的是图书分拣志愿者，另一条说的是舞台巡场志愿者。我没法确认你最终投的是哪个。"
             : scenario.label === "current-turn-cancels-lookup" ? "好，那就不查。"
             : scenario.label === "standalone-chat" ? "给桌上的绿植浇点水，刚好歇一会儿。"
             : "目前我找不到可以确认的原话。";
@@ -148,11 +202,11 @@ try {
     { userId: ownerId, sessionId: competingHistory.id, content: ambiguousTexts[1] },
     { userId: otherId, sessionId: otherHistory.id, content: sameTopicForeignText },
     { userId: otherId, sessionId: otherHistory.id, content: otherTopicForeignText },
+    ...(fixture ? [{ userId: ownerId, sessionId: competingHistory.id, content: fragmentDecoy }] : []),
   ].map(message => ({ ...message, role: "USER" as const, createdAt: oldDate })) });
   const { token } = await createSession(ownerId);
-  for (const scenario of fixture ? cases : cases.slice(0, 1)) {
-    assert.equal(needsChatSourceLookup(scenario.input, []), scenario.shouldLookUp, scenario.label);
-    const { id: sessionId } = await prisma.chatSession.create({ data: { userId: ownerId } });
+  const run = async (scenario: Scenario, sessionId: string) => {
+    const sources = scenario.sources ?? [];
     const turnId = randomUUID();
     const afterContext = { after() {} };
     const store = { afterContext } as unknown as WorkStore;
@@ -160,7 +214,7 @@ try {
       method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({ content: scenario.input, turnId }),
     });
-    const attempt: Measurement = { scenario, sessionId, start: performance.now(), calls: [], crossSessionQueries: 0 };
+    const attempt: Measurement = { scenario, start: performance.now(), calls: [], historyReads: [] };
     active = attempt;
     const response = await workAsyncStorage.run(store, () => POST(request, { params: Promise.resolve({ sessionId }) }));
     const payload = await response.json();
@@ -173,15 +227,16 @@ try {
       (executionTrace as { publication?: { intent?: IntentTrace } } | null)?.publication?.intent).find(Boolean);
     const reply = payload.data?.assistantMessage?.content ?? payload.data?.systemMessage?.content;
     console.log(JSON.stringify({ mode, case: scenario.label, input: scenario.input,
-      ...(scenario.context === "history" ? { historicalOriginal: authorizedText } : {}),
+      ...(sources.length === 1 ? { historicalOriginal: sources[0] } : sources.length > 1 ? { historicalCandidates: sources } : {}),
       reply, status: payload.data?.status, http: response.status, code: payload.data?.systemStatus?.code ?? payload.error?.code,
-      postMs, intent, crossSessionQueries: attempt.crossSessionQueries, modelCalls: attempt.calls }));
+      postMs, intent, crossSessionQueries: attempt.historyReads.length, historyReads: attempt.historyReads, modelCalls: attempt.calls,
+      ...(typeof reply === "string" ? { expressesUncertainty: expressesUncertainty.test(reply) } : {}) }));
 
     assert.equal(providerViolation, undefined, providerViolation);
     assert.equal(response.status, 201, scenario.label);
     assert.equal(payload.data?.status, "committed", scenario.label);
     assert.equal(typeof reply, "string", scenario.label);
-    assert.ok(postMs < 22_000, scenario.label);
+    assert.ok(postMs < postLimitMs, scenario.label);
     assert.deepEqual(attempt.calls.map(call => call.stage).sort(), ["reply", "risk-triage", "short-intent"], scenario.label);
     assert.ok(attempt.calls.every(call => call.status === "200" && call.endMs !== undefined), scenario.label);
     const shortCall = attempt.calls.find(call => call.stage === "short-intent")!;
@@ -189,15 +244,43 @@ try {
     const replyCall = attempt.calls.find(call => call.stage === "reply")!;
     assert.ok(triageCall.startMs <= shortCall.endMs! && shortCall.endMs! <= replyCall.startMs, scenario.label);
     assert.ok(intent, `${scenario.label}: expected persisted intent timing`);
-    assert.equal(intent.context, scenario.context, scenario.label);
-    assert.equal(intent.contextCount, scenario.context === "history" ? 1 : 0, scenario.label);
-    assert.equal(Boolean(attempt.crossSessionQueries), scenario.shouldLookUp, scenario.label);
-    assert.equal(replyCall.ownSourcePresent, scenario.context === "history", scenario.label);
-    assert.ok(!forbiddenFacts.some(phrase => reply.includes(phrase)), scenario.label);
-    if (scenario.context === "history") assert.match(reply, /数据分析.{0,10}实习/u, scenario.label);
-    else assert.doesNotMatch(reply, /数据分析.{0,10}实习/u, scenario.label);
+    if (!fixture && liveNoHistoryCases.includes(scenario.label)) {
+      assert.ok(["none", "unresolved"].includes(intent.context), scenario.label);
+    } else assert.equal(intent.context, sources.length ? "history" : scenario.modelAnchor ? "unresolved" : "none", scenario.label);
+    assert.equal(intent.contextCount, sources.length, scenario.label);
+    assert.deepEqual(attempt.historyReads, scenario.lookupAnchor
+      ? [{ anchor: scenario.lookupAnchor, sameAccount: true, boundedDates: true, crossSession: true }] : [], scenario.label);
+    assert.equal(replyCall.sourceCount, sources.length, scenario.label);
+    assert.equal(replyCall.historyField, sources.length === 1 ? "historicalOriginal" : sources.length > 1 ? "historicalCandidates" : null,
+      scenario.label);
+    assert.ok(replyCall.sourceTextsMatch, scenario.label);
+    for (const { fact, text } of allSources) {
+      assert.equal(reply.includes(fact), sources.includes(text), `${scenario.label}: ${fact}`);
+    }
+    if (sources.length === 1) assert.match(reply, knownRole, scenario.label);
+    if (sources.length > 1) {
+      assert.match(reply, describesConflictingAccounts, scenario.label);
+      assert.doesNotMatch(reply, /没(?:有)?(?:找到|查到|看到)|找不到|查不到/u, scenario.label);
+    }
+    if (scenario.verifyUncertainty) assert.match(reply, expressesUncertainty, `${scenario.label}: must acknowledge missing or conflicting evidence`);
+  };
+  for (const scenario of selectedCases) {
+    providerViolation = undefined;
+    const { id: sessionId } = await prisma.chatSession.create({ data: { userId: ownerId } });
+    try {
+      await run(scenario, sessionId);
+      console.log(JSON.stringify({ mode, case: scenario.label, gate: "passed" }));
+    } catch (error) {
+      failureCases.push(scenario.label);
+      console.log(JSON.stringify({ mode, case: scenario.label, gate: "failed", error: String(error) }));
+    } finally {
+      active = undefined;
+      // Keep each measured turn's prior history identical to the seeded records.
+      await prisma.chatSession.deleteMany({ where: { id: sessionId, userId: ownerId } });
+    }
   }
-  console.log(JSON.stringify({ mode, result: "passed", modelCalls: callCount }));
+  assert.deepEqual(failureCases, [], "One or more retest cases failed.");
+  console.log(JSON.stringify({ mode, result: "passed", modelCalls: callCount, requestCap, postLimitMs }));
 } finally {
   active = undefined;
   globalThis.fetch = originalFetch;

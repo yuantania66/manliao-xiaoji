@@ -32,6 +32,7 @@ import {
   AiRiskLevel,
 } from "./types";
 import { StructuredRagContext } from "@/services/understanding/understandingTypes";
+import { isHistoryLookupCancelled } from "@/services/understanding/retrievalContextService";
 import { buildClinicalContext } from "@/services/clinical/clinicalContextBuilder";
 import { createClinicalStrategyAdvice } from "@/services/clinical/clinicalAdviceService";
 import { buildClinicalTrace, buildSafetySkippedClinicalTrace } from "@/services/clinical/clinicalTrace";
@@ -86,6 +87,7 @@ type CreateChatReplyInput = {
   memoryContext?: AiMemoryContext | null;
   loadMemoryContext?: () => Promise<AiMemoryContext | null>;
   loadReplyRecall?: () => Promise<RecalledContext | null>;
+  loadIntentHistory?: (anchor: string) => Promise<RecalledContext | null>;
   loadApprovedReplyAdvice?: (source: Pick<RecalledEvidence, "sourceTurnId" | "text">) => Promise<string | null>;
   understandingContext?: StructuredRagContext | null;
   episodeMemoryCandidates?: EpisodeMemoryCandidate[];
@@ -131,14 +133,14 @@ const keepExplicitBoundaries = (
   context: PreparedIntent["originalContext"],
 ): ChatIntentSelection => {
   if (context.interaction.stopIntent) return {
-    ...selection, recentMessages: [], historicalOriginal: null,
+    ...selection, recentMessages: [], historicalOriginals: [],
     trace: { ...selection.trace, intent: "pause", context: "none", contextCount: 0 },
   };
   if (!context.correction) return selection;
   const requiredIds = new Set([context.correction.targetTurnId, context.correction.stillOpenUserIntent?.sourceTurnId]);
   const recentMessages = context.adjacentTurns.filter(turn => requiredIds.has(turn.id));
   return {
-    ...selection, recentMessages, historicalOriginal: null,
+    ...selection, recentMessages, historicalOriginals: [],
     trace: { ...selection.trace, intent: "correct", context: "recent", contextCount: recentMessages.length },
   };
 };
@@ -715,7 +717,7 @@ const executeChatReply = async ({
       responsePlanRegenerateConstraint: preparedIntent && !useRawSafetyContext
         ? [formatChatIntentForReply(preparedIntent.selection.trace), constraint].filter(Boolean).join("\n\n")
         : constraint,
-      historicalOriginal: useRawSafetyContext ? null : preparedIntent?.selection.historicalOriginal,
+      historicalOriginals: useRawSafetyContext ? undefined : preparedIntent?.selection.historicalOriginals,
       signal,
       ...(advice ? { loadApprovedReplyAdvice: advice } : {}),
       inspectExternalPrompt: inspectExternalPrompt
@@ -1050,12 +1052,10 @@ export const createChatReply = async (input: CreateChatReplyInput): Promise<Chat
       const selection = await selectChatIntent({
         turnId: identity.turnId, userMessage: input.userMessage, recentMessages: visibleRecent,
         signal: supervised.signal, availableMs: supervised.availableBeforeGenerationMs(),
-        loadReplyRecall: input.userId && input.userId !== "anonymous" ? input.loadReplyRecall : undefined,
-        allowHistory: async () => {
-          if (originalContext.interaction.stopIntent || originalContext.repairSignal || !await supervised.permitsHistoryLookup()) return false;
-          const { needsChatSourceLookup } = await import("@/services/understanding/retrievalContextService");
-          return needsChatSourceLookup(input.userMessage, visibleRecent);
-        },
+        loadReplyRecall: input.userId && input.userId !== "anonymous" ? input.loadIntentHistory : undefined,
+        allowHistory: async () => !originalContext.interaction.stopIntent &&
+          !originalContext.repairSignal && !originalContext.correction && !isHistoryLookupCancelled(input.userMessage) &&
+          await supervised.permitsHistoryLookup(),
       });
       intent = keepExplicitBoundaries(selection, originalContext);
       return executeChatReply({

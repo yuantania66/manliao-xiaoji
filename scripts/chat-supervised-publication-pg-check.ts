@@ -257,7 +257,7 @@ async function main() {
               await delay(0);
               elapsedOffset += 18_001;
             }
-            return reply(JSON.stringify({ intent: "share", context: "none", recentIds: [] }));
+            return reply(JSON.stringify({ intent: "share", context: "none", recentIds: [], historyAnchor: null }));
           }
           if (temperature === 0.1) {
             calls.push("understanding");

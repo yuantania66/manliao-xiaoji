@@ -1,5 +1,6 @@
 import { MessageStatus, Prisma, RelationshipStatus } from "@prisma/client";
 
+import { ownResponseClauses } from "@/conversation-os/control/turnMeaningEvidence";
 import type { RecalledContext, RecalledEvidence } from "@/conversation-os/control/types";
 import { prisma } from "@/lib/prisma";
 import type { AiConversationMessage } from "@/services/ai/types";
@@ -40,6 +41,9 @@ const lexicalFragments = (terms: string[]) => unique(terms.flatMap((term) => {
 }));
 const recallRequest = /^(?:(?:请|麻烦|能不能|能|可以|你|帮我)\s*){0,4}(?:找回|找一下|找找|查找|查一下|翻一下|翻看|回顾|回忆|复述|还记得|记不记得|继续聊|接着聊)(?:一下)?\s*(?:我们?|你)?(?:之前|以前|更早|上次|那次|刚才)(?=说|提|聊|谈|发|写)/u;
 const cancelledRecall = /(?:不要|不用|不必|别)(?:(?:再|帮我)*(?:查|找|翻|回顾|回忆|复述)|(?:再)?(?:提|聊)(?:这个|这件事|这事|上次的事))|算了[。！!\s]*$|[，,。！!；;\n]\s*算了\s*(?=[，,。！!；;\n])/u;
+const recallDeclined = /(?:不想|不愿意|不希望|不需要|不要|不用|不必|别|先不)(?:(?:你|您|再|继续|帮我)\s*){0,4}(?:查|找|翻|回顾|回忆|复述)/u;
+export const isHistoryLookupCancelled = (text: string): boolean =>
+  ownResponseClauses(text.replace(quotePattern, " ")).some(clause => cancelledRecall.test(clause) || recallDeclined.test(clause));
 
 const confirmationAfterDays = () => {
   const value = Number(process.env.CHAT_RECALL_CONFIRM_AFTER_DAYS ?? "7");
@@ -118,14 +122,22 @@ export const buildConversationRetrievalContext = async ({
   sessionId,
   currentMessage,
   recentMessages,
+  historyAnchor,
 }: {
   userId: string;
   sessionId: string;
   currentMessage: { id: string; content: string; createdAt: Date | string };
   recentMessages: AiConversationMessage[];
+  /** Only the supervised intent path passes a validated, literal search term. */
+  historyAnchor?: string;
 }): Promise<{ cues: RetrievalCues; recalledContext: RecalledContext | null }> => {
   const text = currentMessage.content;
-  const { cues: localCues, needed } = prepareHistoryLookup(text, recentMessages);
+  const { cues: localCues, needed } = historyAnchor === undefined
+    ? prepareHistoryLookup(text, recentMessages)
+    : {
+      cues: { people: [], topics: [historyAnchor], emotions: [], text },
+      needed: historyAnchor.length >= 2 && historyAnchor.length <= 48 && text.includes(historyAnchor) && !isHistoryLookupCancelled(text),
+    };
   const empty = (cues = localCues) => ({ cues, recalledContext: null });
   if (!needed) return empty();
   const explicitTopics = localCues.topics;
@@ -146,6 +158,51 @@ export const buildConversationRetrievalContext = async ({
     if (!await findCurrent()) return empty();
 
     const cues = { ...localCues };
+    const beforeCurrent: Prisma.ChatMessageWhereInput = {
+      ...visibleUserTurns(userId),
+      id: { not: currentMessage.id },
+      createdAt: { lt: cutoff },
+    };
+    const ageLimit = confirmationAfterDays();
+    const verify = (candidates: SourceMessage[]) => prisma.$transaction(async (tx) => {
+      if (!await findCurrent(tx)) return null;
+      return visibleSources(userId, candidates, cutoff, currentMessage.id, tx);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+    const recall = (sources: SourceMessage[], matchedTerms: (source: SourceMessage) => string[], personCandidates: string[]) => ({
+      cues,
+      recalledContext: {
+        referenceText: text,
+        currentTurnCreatedAt: cutoff.toISOString(),
+        candidates: sources.map((source): RecalledEvidence => ({
+          sourceTurnId: source.id, sourceConversationId: source.sessionId, role: "user",
+          text: source.content, createdAt: source.createdAt.toISOString(), matchedTerms: matchedTerms(source),
+        })),
+        personCandidates,
+        confirmationAfterDays: ageLimit,
+      },
+    });
+
+    if (historyAnchor !== undefined) {
+      const matches = await prisma.chatMessage.findMany({
+        where: {
+          ...beforeCurrent,
+          createdAt: { lt: cutoff, gte: new Date(cutoff.getTime() - ageLimit * 86_400_000) },
+          content: { contains: historyAnchor },
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        select: SOURCE_SELECT,
+        take: SOURCE_LIMIT,
+      });
+      const verified = matches.length ? await verify(matches) : null;
+      if (!verified?.length) return empty(cues);
+      const distinct = new Map<string, SourceMessage>();
+      for (const source of verified) {
+        if (source.content.includes(historyAnchor) && !distinct.has(source.content)) distinct.set(source.content, source);
+      }
+      const sources = [...distinct.values()].slice(0, CANDIDATE_LIMIT);
+      return sources.length ? recall(sources, () => [historyAnchor], []) : empty(cues);
+    }
+
     const relationships = await prisma.relationship.findMany({
       where: { userId, user: { status: "ACTIVE" }, status: { in: RELATIONSHIP_STATUSES }, currentVersionId: { not: null } },
       select: { id: true, userId: true, status: true, currentVersionId: true },
@@ -175,11 +232,6 @@ export const buildConversationRetrievalContext = async ({
     const directNames = storedNames.filter((name) => text.includes(name));
     cues.people = unique([...cues.people, ...directNames]).slice(0, 12);
 
-    const beforeCurrent: Prisma.ChatMessageWhereInput = {
-      ...visibleUserTurns(userId),
-      id: { not: currentMessage.id },
-      createdAt: { lt: cutoff },
-    };
     const recentIds = unique(recentMessages.slice(-24).filter((message) => message.role === "user" && message.id !== currentMessage.id)
       .flatMap((message) => message.id ? [message.id] : []));
     const recent = recentIds.length ? await prisma.chatMessage.findMany({
@@ -241,34 +293,14 @@ export const buildConversationRetrievalContext = async ({
     }).slice(0, CANDIDATE_LIMIT);
     if (!candidates.length) return empty(cues);
     // Original turns and raw privacy events must agree at the final retrieval boundary.
-    const verified = await prisma.$transaction(async (tx) => {
-      if (!await findCurrent(tx)) return null;
-      return visibleSources(userId, candidates, cutoff, currentMessage.id, tx);
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+    const verified = await verify(candidates);
     if (!verified) return empty();
     if (!verified.length) return empty(cues);
     candidates = verified;
     const personCandidates = unique([...cues.people, ...recentPeople]).filter((name) =>
       text.includes(name) || candidates.some((source) => source.content.includes(name)));
     cues.people = personCandidates.slice(0, 12);
-    const evidence: RecalledEvidence[] = candidates.map((source) => ({
-      sourceTurnId: source.id,
-      sourceConversationId: source.sessionId,
-      role: "user",
-      text: source.content,
-      createdAt: source.createdAt.toISOString(),
-      matchedTerms: matchedTerms(source),
-    }));
-    return {
-      cues,
-      recalledContext: {
-        referenceText: text,
-        currentTurnCreatedAt: cutoff.toISOString(),
-        candidates: evidence,
-        personCandidates,
-        confirmationAfterDays: confirmationAfterDays(),
-      },
-    };
+    return recall(candidates, matchedTerms, personCandidates);
   } catch {
     // Optional recall cannot turn a database enhancement failure into a failed chat turn.
     return empty();
