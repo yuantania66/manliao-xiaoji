@@ -1,6 +1,7 @@
 import { removeNoteUploadFile } from "@/app/api/uploads/notes/storage";
 import { AppError } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
+import { anonymizeCancellationFeedback } from "./cancellationFeedback";
 
 export const drainAccountCancellationFiles = async (taskIds: string[]) => {
   const tasks = await prisma.accountCancellationFileDeletion.findMany({
@@ -61,7 +62,12 @@ export const cancelAccountData = async ({
     });
   }
 
+  const originalFeedback = await tx.feedback.findMany({
+    where: { userId }, select: { type: true, content: true },
+  });
+  const anonymousFeedback = originalFeedback.map(anonymizeCancellationFeedback).filter(row => row !== null);
   await tx.feedback.deleteMany({ where: { userId } });
+  if (anonymousFeedback.length) await tx.feedback.createMany({ data: anonymousFeedback });
   const uploads = await tx.noteUpload.findMany({
     where: { userId },
     select: { storageKey: true },

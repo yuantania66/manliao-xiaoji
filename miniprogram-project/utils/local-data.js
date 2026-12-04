@@ -73,6 +73,21 @@ const readNotes = () => {
 
 const writeNotes = (notes) => isGuestOwnerActive() && safeSet(GUEST_NOTE_KEY, Array.isArray(notes) ? notes : []);
 
+const deleteGuestNote = (noteId) => {
+  if (!isGuestOwnerActive()) throw new Error("身份已变化，请返回后重新打开小记。");
+  // Details are opened from the migrated list. Do not fall back to an older list
+  // when a destructive action cannot read the current one.
+  const current = safeGetResult(GUEST_NOTE_KEY);
+  if (!current.ok || !Array.isArray(current.value) || !current.value.some((item) => item?.id === noteId)) {
+    throw new Error("暂时读不到这条小记，请返回列表查看或重试。");
+  }
+  const failureMessage = "小记暂时无法删除，原记录还在，请重试。";
+  if (!writeNotes(current.value.filter((item) => item?.id !== noteId))) throw new Error(failureMessage);
+  const saved = safeGetResult(GUEST_NOTE_KEY);
+  if (!saved.ok || !Array.isArray(saved.value)) throw new Error("暂时无法确认删除结果，请返回列表查看。");
+  if (saved.value.some((item) => item?.id === noteId)) throw new Error(failureMessage);
+};
+
 const isPersistedNoteImage = (item) => {
   const root = wx.env && wx.env.USER_DATA_PATH;
   return Boolean(root && item && typeof item === "object" && item.type === "image" &&
@@ -240,6 +255,7 @@ module.exports = {
   writeChatMessages,
   readNotes,
   writeNotes,
+  deleteGuestNote,
   readNoteDraft,
   claimLegacyNoteDraft,
   sealUnownedLegacyNoteDraft,

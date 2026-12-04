@@ -1,5 +1,5 @@
 <view class="page page-with-fixed-back">
-  <navigator url="/pages/me/me" class="back fixed-back" style="top: {{backTop}}px;" hover-class="none">‹ 返回</navigator>
+  <view bindtap="goBack" role="button" class="back fixed-back" style="top: {{backTop}}px;" hover-class="none">‹ 返回</view>
   <view class="eyebrow">我的</view>
   <view class="title">设置</view>
   <view class="body intro">管理隐私、账号和反馈。</view>

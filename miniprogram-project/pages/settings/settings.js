@@ -1,5 +1,6 @@
 const { clearAuth, getDataMode } = require("../../utils/auth");
 const { getSafeLayout } = require("../../utils/layout");
+const { returnToPage } = require("../../utils/navigation");
 
 Page({
   data: {
@@ -11,6 +12,12 @@ Page({
   onLoad() {
     const layout = getSafeLayout();
     this.setData({ backTop: layout.backTop });
+  },
+
+  goBack() {
+    const fallback = () => returnToPage(getDataMode() === "none" ? "/pages/auth/auth" : "/pages/me/me");
+    if (getCurrentPages().length > 1) wx.navigateBack({ fail: fallback });
+    else fallback();
   },
 
   onShow() {

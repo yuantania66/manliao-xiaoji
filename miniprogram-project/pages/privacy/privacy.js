@@ -1,5 +1,6 @@
 const { getSafeLayout } = require("../../utils/layout");
-const { captureAuthAuthority, isCurrentAuthAuthority } = require("../../utils/auth");
+const { returnToPage } = require("../../utils/navigation");
+const { captureAuthAuthority, getDataMode, isCurrentAuthAuthority } = require("../../utils/auth");
 const { request } = require("../../utils/request");
 
 const consentPath = "/api/settings/training-consent";
@@ -21,6 +22,12 @@ Page({
   onLoad() {
     const layout = getSafeLayout();
     this.setData({ backTop: layout.backTop });
+  },
+
+  goBack() {
+    const fallback = () => returnToPage(getDataMode() === "none" ? "/pages/auth/auth" : "/pages/settings/settings");
+    if (getCurrentPages().length > 1) wx.navigateBack({ fail: fallback });
+    else fallback();
   },
 
   onShow() {

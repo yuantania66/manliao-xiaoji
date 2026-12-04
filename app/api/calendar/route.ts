@@ -29,13 +29,7 @@ const parseMonth = (value: string | null) => {
   return { month, start, end };
 };
 
-const formatDateInTimeZone = (date: Date, timeZone = "Asia/Shanghai") =>
-  new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(date);
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 type CalendarDay = {
   date: string;
@@ -78,6 +72,14 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const { month, start, end } = parseMonth(searchParams.get("month"));
     const timeZone = searchParams.get("timeZone") || "Asia/Shanghai";
+    const chatDate = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    });
+    // Instant-based records can fall either side of UTC midnight. Include both edges and filter by local month below.
+    const chatRange = { gte: new Date(start.getTime() - DAY_MS), lt: new Date(end.getTime() + DAY_MS) };
 
     const [notes, chatMessages, chatSessions, events, emotionSlices] = await prisma.$transaction([
       prisma.note.findMany({
@@ -98,7 +100,7 @@ export async function GET(request: NextRequest) {
           userId: user.id,
           ...excludeTerminalChatSupport,
           status: { not: MessageStatus.BLOCKED },
-          createdAt: { gte: start, lt: end },
+          createdAt: chatRange,
         },
         orderBy: { createdAt: "asc" },
         select: {
@@ -109,7 +111,7 @@ export async function GET(request: NextRequest) {
       prisma.chatSession.findMany({
         where: {
           userId: user.id,
-          lastMessageAt: { gte: start, lt: end },
+          lastMessageAt: chatRange,
         },
         orderBy: { lastMessageAt: "asc" },
         select: {
@@ -158,7 +160,7 @@ export async function GET(request: NextRequest) {
     }
 
     for (const message of chatMessages) {
-      const date = formatDateInTimeZone(message.createdAt, timeZone);
+      const date = chatDate.format(message.createdAt);
       if (!date.startsWith(month)) continue;
       const day = ensureDay(days, date);
       day.chatMessageCount += 1;
@@ -169,7 +171,7 @@ export async function GET(request: NextRequest) {
 
     for (const session of chatSessions) {
       if (!session.lastMessageAt) continue;
-      const date = formatDateInTimeZone(session.lastMessageAt, timeZone);
+      const date = chatDate.format(session.lastMessageAt);
       if (!date.startsWith(month)) continue;
       const day = ensureDay(days, date);
       if (day.chatMessageCount === 0) {

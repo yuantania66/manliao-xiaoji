@@ -33,7 +33,8 @@
   <scroll-view class="messages" style="top: calc({{pageTop}}px + 136rpx); bottom: calc({{inputBottom}}px + 140rpx);" scroll-y enhanced show-scrollbar="{{messages.length > 0}}" scroll-with-animation scroll-into-view="{{scrollTarget}}" scroll-top="{{scrollTop}}" bindscroll="onMessagesScroll">
     <view class="messages-content">
       <view wx:if="{{dataMode !== 'guest' && statusText}}" class="mode-notice">{{statusText}}</view>
-      <view wx:if="{{isGreetingLoading}}" class="greeting-loading" aria-live="polite">正在准备一句问候…</view>
+      <view wx:if="{{historyNotice}}" class="mode-notice" aria-live="polite">{{historyNotice}}</view>
+      <view wx:if="{{isGreetingLoading}}" class="greeting-loading" aria-live="polite">{{targetSessionId || targetMessageId || targetDate ? "正在查找聊天记录…" : "正在准备一句问候…"}}</view>
       <view wx:elif="{{showDefaultWelcome && !targetSessionId && !targetMessageId && !targetDate}}" class="message-row message-ai default-welcome">
         <view class="welcome-sender">小慢</view>
         <view class="message-bubble">

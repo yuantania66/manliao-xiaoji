@@ -20,7 +20,7 @@
         <view class="note-date">{{item.dateLabel}}</view>
         <view wx:if="{{!item.content}}" class="note-title">{{item.title}}</view>
         <view wx:else class="note-body">{{item.content}}</view>
-        <view wx:if="{{item.mood}}" class="note-mood">{{item.mood.name}} · {{item.mood.desc}}</view>
+        <view wx:if="{{item.mood}}" class="note-mood">{{item.mood.name}}<text wx:if="{{item.mood.desc}}"> · {{item.mood.desc}}</text></view>
       </view>
       <view wx:if="{{item.images.length}}" class="note-thumb-wrap">
         <image wx:if="{{item.thumbUrl}}" class="note-thumb" src="{{item.thumbUrl}}" mode="aspectFill" binderror="onThumbError" data-id="{{item.id}}" data-generation="{{resultGeneration}}" />

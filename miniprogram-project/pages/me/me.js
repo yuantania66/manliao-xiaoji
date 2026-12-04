@@ -103,7 +103,7 @@ Page({
       this.authCheckPending = false;
     }
     if (!auth && !isGuest()) {
-      this.setData({ isLoggedIn: false, profileEditing: false, profileRequired: false, isSavingProfile: false });
+      this.clearAccountView();
       wx.redirectTo({ url: "/pages/auth/auth" });
       return;
     }
@@ -140,6 +140,51 @@ Page({
       }).catch(() => undefined);
     }
     if (auth) this.reconcileAuth();
+  },
+
+  clearAccountView(loginError = "") {
+    this.profilePageEpoch = (this.profilePageEpoch || 0) + 1;
+    this.loginAttemptId = (this.loginAttemptId || 0) + 1;
+    this.authCheckId = (this.authCheckId || 0) + 1;
+    this.profileSaveId = (this.profileSaveId || 0) + 1;
+    this.authCheckPending = false;
+    this.authCheckGuard = null;
+    this.visibleUserId = "";
+    this.visibleAuthAuthority = null;
+    this.growthAuthority = null;
+    this.latestPlant = null;
+    this.stopGrowth();
+    this.setData({
+      isLoggedIn: false,
+      isCheckingAuth: false,
+      isLoggingIn: false,
+      phoneLoginReady: false,
+      membershipText: getMembershipText(null),
+      connectionText: "未连接微信账号",
+      loginError,
+      profileEditing: false,
+      profileRequired: false,
+      isSavingProfile: false,
+      profileNickname: "",
+      originalProfileNickname: "",
+      avatarLocalPath: "",
+      avatarPreview: "",
+      guestAvatarPath: "",
+      guestInitial: "慢",
+      guestAvatarStyle: getAvatarStyle(0),
+      growthReady: false,
+      growthDays: 0,
+      growthLabel: "",
+      growthError: "",
+      plantBackground: "",
+      newestLeafOrigin: "50% 50%"
+    });
+  },
+
+  clearExpiredAccountView() {
+    if (getAuth() || isGuest()) return false;
+    this.clearAccountView("登录状态已失效，请重新登录。");
+    return true;
   },
 
   startGrowth() {
@@ -308,16 +353,19 @@ Page({
         failure = error;
         if (!isCurrent(error)) return;
         const stillStored = getAuth();
+        if (!stillStored) {
+          this.clearAccountView("登录状态已失效，请重新登录。");
+          return;
+        }
         this.setData({
-          isLoggedIn: Boolean(stillStored),
+          isLoggedIn: true,
           membershipText: getMembershipText(stillStored),
-          connectionText: stillStored ? "微信账号已连接 · 云端同步已开启" : "未连接微信账号",
-          loginError: stillStored
-            ? "暂时无法验证登录状态，请检查网络后重试。"
-            : "登录状态已失效，请重新登录。"
+          connectionText: "微信账号已连接 · 云端同步已开启",
+          loginError: "暂时无法验证登录状态，请检查网络后重试。"
         });
       })
       .finally(() => {
+        if (this.authCheckId !== checkId || this.clearExpiredAccountView()) return;
         if (isCurrent(failure)) {
           this.authCheckPending = false;
           this.setData({ isCheckingAuth: false });
@@ -588,11 +636,15 @@ Page({
       .catch((error) => {
         failure = error;
         if (uploadedId && !committed) discardProfileAvatar(uploadedId, authToken).catch(() => undefined);
-        if (isCurrent(error)) {
+        if (!isCurrent(error)) return;
+        if (isCurrentAuthFailure(authority, error)) {
+          this.clearAccountView("登录状态已失效，请重新登录。");
+        } else {
           this.setData({ loginError: error.message || "资料保存失败" });
         }
       })
       .finally(() => {
+        if (this.profileSaveId !== operationId || this.clearExpiredAccountView()) return;
         if (isCurrent(failure)) this.setData({ isSavingProfile: false });
       });
   },

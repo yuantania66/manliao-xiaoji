@@ -530,6 +530,7 @@ wx.request = (options) => {
 await assert.rejects(api.abandonProfileSession("candidate-profile-token"), /cleanup failed/);
 assert.equal(sessionRequestUrls.length, 1, "server failures must not be hidden by logout fallback");
 runtimeEnvVersion = "release";
+const realGetMe = api.getMe;
 api.getMe = () => getMeImpl();
 api.loginWithWechatPhone = (codes) => {
   phoneApiCalls += 1;
@@ -1022,5 +1023,123 @@ auth.saveAuth(completeAuth);
 guestMe.onShow();
 await tick();
 assert.equal(guestMe.data.guestAvatarPath, "", "A registered account must not inherit the guest avatar");
+
+
+// Follow the visible control, including when Privacy was opened during login.
+const privacyPage = loadPage(require.resolve("../miniprogram-project/pages/privacy/privacy.js"));
+const settingsPage = loadPage(require.resolve("../miniprogram-project/pages/settings/settings.js"));
+for (const markup of [privacyWxml, settingsWxml]) {
+  assert.match(markup, /bindtap="goBack"[^>]*class="back fixed-back"/u);
+}
+let pageStack = [];
+const setStack = (...routes) => { pageStack = routes.map((route) => ({ route })); };
+global.getCurrentPages = () => pageStack;
+wx.navigateBack = ({ delta = 1 } = {}) => { pageStack.splice(-delta); };
+wx.redirectTo = ({ url }) => { pageStack[pageStack.length - 1] = { route: url.slice(1) }; };
+storage.clear();
+setStack("pages/auth/auth", "pages/privacy/privacy");
+privacyPage.goBack();
+assert.deepEqual(pageStack.map(({ route }) => route), ["pages/auth/auth"]);
+for (let repeat = 0; repeat < 2; repeat += 1) {
+  setStack("pages/me/me", "pages/settings/settings", "pages/privacy/privacy");
+  privacyPage.goBack();
+  assert.equal(pageStack.at(-1).route, "pages/settings/settings");
+  settingsPage.goBack();
+  assert.deepEqual(pageStack.map(({ route }) => route), ["pages/me/me"]);
+}
+setStack("pages/privacy/privacy");
+privacyPage.goBack();
+assert.deepEqual(pageStack.map(({ route }) => route), ["pages/auth/auth"]);
+setStack("pages/settings/settings");
+settingsPage.goBack();
+assert.deepEqual(pageStack.map(({ route }) => route), ["pages/auth/auth"]);
+auth.enterGuest();
+setStack("pages/privacy/privacy");
+privacyPage.goBack();
+assert.deepEqual(pageStack.map(({ route }) => route), ["pages/settings/settings"]);
+settingsPage.goBack();
+assert.deepEqual(pageStack.map(({ route }) => route), ["pages/me/me"]);
+
+// The request clears only its own expired token. The card must also stop
+// rendering that account's cached profile, edit draft and growth immediately.
+api.getMe = realGetMe;
+wx.request = (options) => { pendingRequest = options; };
+auth.saveAuth(validAuth);
+const expiringMe = loadPage(mePath);
+Object.assign(expiringMe.data, {
+  isLoggedIn: true,
+  profileNickname: "合成账号甲",
+  originalProfileNickname: "合成账号甲",
+  avatarPreview: "test-previous-avatar",
+  avatarLocalPath: "test-avatar-draft",
+  profileEditing: true,
+  isSavingProfile: true,
+  growthReady: true,
+  growthDays: 7,
+  plantBackground: "test-previous-plant"
+});
+expiringMe.reconcileAuth();
+pendingRequest.success({ statusCode: 401 });
+await tick();
+assert.equal(auth.getAuth(), null);
+assert.equal(expiringMe.data.isLoggedIn, false);
+assert.match(expiringMe.data.loginError, /已失效/);
+for (const key of ["profileNickname", "originalProfileNickname", "avatarPreview", "avatarLocalPath", "plantBackground"]) {
+  assert.equal(expiringMe.data[key], "", "The expired identity must clear " + key);
+}
+assert.equal(expiringMe.data.profileEditing, false);
+assert.equal(expiringMe.data.isSavingProfile, false);
+assert.equal(expiringMe.data.isCheckingAuth, false);
+assert.equal(expiringMe.data.growthReady, false);
+assert.equal(expiringMe.data.growthDays, 0);
+
+auth.saveAuth(validAuth);
+const switchedMe = loadPage(mePath);
+switchedMe.reconcileAuth();
+const oldMeRequest = pendingRequest;
+auth.saveAuth(completeAuth);
+switchedMe.reconcileAuth();
+const currentMeRequest = pendingRequest;
+currentMeRequest.success({ statusCode: 200, data: { ok: true, data: { user: completeAuth.user } } });
+await tick();
+oldMeRequest.success({ statusCode: 401 });
+await tick();
+assert.equal(auth.getAuth().user.id, completeAuth.user.id);
+assert.equal(switchedMe.data.isLoggedIn, true);
+assert.equal(switchedMe.data.profileNickname, completeAuth.user.nickname);
+assert.doesNotMatch(switchedMe.data.loginError, /已失效/);
+
+
+// A session can expire on the device while the request is still in flight,
+// leaving no server-issued clearance for the request to return.
+const expiry = Date.now() + 2_000;
+auth.saveAuth({ ...validAuth, expiresAt: new Date(expiry).toISOString() });
+const elapsedMe = loadPage(mePath);
+Object.assign(elapsedMe.data, { isLoggedIn: true, profileNickname: "合成账号甲" });
+elapsedMe.reconcileAuth();
+const realNow = Date.now;
+try {
+  Date.now = () => expiry + 1;
+  pendingRequest.success({ statusCode: 401 });
+  await tick();
+} finally {
+  Date.now = realNow;
+}
+assert.equal(auth.getAuth(), null);
+assert.equal(elapsedMe.data.isLoggedIn, false, "A request finishing after local expiry must clear the active view");
+assert.equal(elapsedMe.data.profileNickname, "");
+
+auth.saveAuth({ ...validAuth, user: { ...validAuth.user, avatarUrl: "/test/avatar-a" } });
+const editMe = loadPage(mePath);
+Object.assign(editMe.data, { isLoggedIn: true, profileEditing: true, profileNickname: "待保存的合成昵称" });
+editMe.saveProfile();
+await tick();
+assert.equal(pendingRequest.method, "PATCH");
+pendingRequest.success({ statusCode: 401 });
+await tick();
+assert.equal(auth.getAuth(), null);
+assert.equal(editMe.data.isLoggedIn, false);
+assert.equal(editMe.data.profileEditing, false);
+assert.equal(editMe.data.profileNickname, "");
 
 console.log("Miniapp login release check passed.");

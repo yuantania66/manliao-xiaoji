@@ -13,7 +13,7 @@
   <view class="profile-card card-sage {{carePlaying ? 'care-playing' : ''}}">
     <view class="profile-top">
     <view class="avatar-garden">
-    <image wx:if="{{avatarPreview}}" class="avatar avatar-image" src="{{avatarPreview}}" mode="aspectFill" />
+    <image wx:if="{{isLoggedIn && avatarPreview}}" class="avatar avatar-image" src="{{avatarPreview}}" mode="aspectFill" />
     <image wx:elif="{{!isLoggedIn && guestAvatarPath}}" class="avatar avatar-image guest-illustrated-avatar" src="{{guestAvatarPath}}" mode="aspectFill" />
     <view wx:else class="avatar" style="background: {{guestAvatarStyle}}">{{guestInitial}}</view>
       <view wx:if="{{isLoggedIn && growthReady}}" class="growth-plant" style="background-image: {{plantBackground}};" aria-hidden="true"></view>

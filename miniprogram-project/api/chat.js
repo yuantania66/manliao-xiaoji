@@ -12,9 +12,9 @@ const createSession = () =>
     data: { title: "慢慢说" }
   });
 
-const listMessages = (sessionId, { historyOnly = false, turnId = "" } = {}) =>
+const listMessages = (sessionId, { historyOnly = false, turnId = "", before = "" } = {}) =>
   request({
-    url: `/api/chat/sessions/${sessionId}/messages?pageSize=50${historyOnly ? "&historyOnly=1" : ""}${turnId ? `&turnId=${encodeURIComponent(turnId)}` : ""}`
+    url: `/api/chat/sessions/${sessionId}/messages?pageSize=50${historyOnly ? "&historyOnly=1" : ""}${turnId ? `&turnId=${encodeURIComponent(turnId)}` : ""}${before ? `&before=${encodeURIComponent(before)}` : ""}`
   });
 
 const sendMessage = (sessionId, content, turnId, timeout = CHAT_REPLY_WAIT_MS) =>

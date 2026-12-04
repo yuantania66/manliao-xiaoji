@@ -46,7 +46,7 @@
 
     <view class="detail-divider"></view>
     <view class="detail-meta">
-      <view wx:if="{{note.hasMood}}" class="mood-pill">☼ {{note.mood.name}} · {{note.mood.desc}}</view>
+      <view wx:if="{{note.hasMood}}" class="mood-pill">☼ {{note.mood.name}}<text wx:if="{{note.mood.desc}}"> · {{note.mood.desc}}</text></view>
       <view class="detail-time">{{note.dateLabel}}</view>
     </view>
   </view>

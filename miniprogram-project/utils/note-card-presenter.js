@@ -200,7 +200,11 @@ const cardMethods = {
       .catch((error) => {
         if (!current()) return;
         const errMsg = (error && error.errMsg) || "";
-        const isAuthError = errMsg.includes("auth") || errMsg.includes("authorize") || errMsg.includes("permission");
+        if (/cancel|取消/iu.test(errMsg)) {
+          this.setData({ slipFeedback: "已取消保存" });
+          return;
+        }
+        const isAuthError = /auth|permission/iu.test(errMsg);
         this.setData({ slipFeedback: isAuthError ? "需要相册权限后才能保存" : "保存失败，请再试一次" });
         if (isAuthError) {
           wx.showModal({

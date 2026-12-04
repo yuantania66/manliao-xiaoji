@@ -166,7 +166,9 @@ function attachWallpaper(base) {
       if (!active(this)) return Promise.resolve();
       if (this.wallpaperInitializeInflight) return this.wallpaperInitializeInflight;
       if (busy(this)) return Promise.resolve();
-      if (this.pendingWallpaperAction || !this.wallpaperView) return this.commitWallpaper(this.pendingWallpaperAction || null);
+      if (this.pendingWallpaperAction || !this.wallpaperView) {
+        return this.commitWallpaper(this.pendingWallpaperAction || { action: "initialize" });
+      }
       return base.prepareSlipShare.call(this);
     },
     regenerateSlip() {

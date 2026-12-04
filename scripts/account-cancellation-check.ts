@@ -7,6 +7,10 @@ import path from "node:path";
 import { PrismaClient } from "@prisma/client";
 
 const main = async () => {
+const database = new URL(process.env.DATABASE_URL ?? "");
+assert.ok(["127.0.0.1", "[::1]"].includes(database.hostname));
+assert.match(decodeURIComponent(database.pathname), /^\/[\w-]+_test$/u, "Use an isolated cancellation test database");
+assert.ok([...database.searchParams.keys()].every(key => key === "schema") && !database.hash);
 const prisma = new PrismaClient();
 const uploadRoot = await mkdtemp(path.join(os.tmpdir(), "xinqing-cancel-"));
 process.env.UPLOAD_DIR = uploadRoot;
@@ -131,6 +135,19 @@ try {
       visibilityRevokedAt: new Date(),
     },
   });
+  const plain = "建议小记支持导出。";
+  const mixed = "我是合成用户阿棠，联系方式 13500000000；弱网时小记保存没有结果，我以为内容丢了，所以不用了。";
+  const newFeedback = await Promise.all([
+    { type: "功能建议", content: plain },
+    { type: "使用问题", content: mixed },
+    { type: "使用问题", content: "夜里在合成地点北湾十四号操作壁纸，关联记录编号 FK-1358。" },
+  ].map(feedback => prisma.feedback.create({
+    data: { userId: target.user.id, ...feedback, contact: "test@private.invalid", userAgent: "synthetic-private-device" },
+  })));
+  const anonymousControl = await prisma.feedback.create({
+    data: { type: "使用问题", content: "unlinked-control", contact: "control@private.invalid", userAgent: "control-device" },
+  });
+  const anonymousBefore = await prisma.feedback.findMany({ where: { createdAt: new Date(0) }, select: { id: true } });
   const taskIds = await cancelAccountData({
     userId: target.user.id,
     phone: target.user.phone,
@@ -138,16 +155,6 @@ try {
   });
 
   assert.equal(await prisma.user.count({ where: { id: target.user.id } }), 0);
-  const tombstone = await prisma.user.findFirstOrThrow({
-    where: { status: "CANCELLED", phone: null, wechatOpenid: null },
-    orderBy: { createdAt: "desc" },
-  });
-  assert.equal(tombstone.status, "CANCELLED");
-  assert.notEqual(tombstone.id, target.user.id);
-  assert.equal(tombstone.phone, null);
-  assert.equal(tombstone.wechatOpenid, null);
-  assert.equal(tombstone.nickname, null);
-  assert.equal(tombstone.avatarUrl, null);
   assert.equal(await prisma.session.count({ where: { userId: target.user.id } }), 0);
   assert.equal(await prisma.chatSession.count({ where: { userId: target.user.id } }), 0);
   assert.equal(await prisma.assistantPublication.count({ where: { userId: target.user.id } }), 0);
@@ -158,13 +165,20 @@ try {
   assert.equal(await prisma.p4ProfileCache.count({ where: { userId: target.user.id } }), 0);
   assert.equal(await prisma.p6AcceptedMemorySnapshot.count({ where: { userId: target.user.id } }), 0);
   assert.equal(await prisma.feedback.count({ where: { userId: target.user.id } }), 0);
-  const anonymousFeedback = await prisma.feedback.findUniqueOrThrow({
-    where: { id: target.feedback.id },
+  const originalIds = [target.feedback.id, ...newFeedback.map(({ id }) => id)];
+  assert.equal(await prisma.feedback.count({ where: { id: { in: originalIds } } }), 0);
+  const anonymousFeedback = await prisma.feedback.findMany({
+    where: { createdAt: new Date(0), id: { notIn: anonymousBefore.map(({ id }) => id) } },
   });
-  assert.equal(anonymousFeedback.userId, null);
-  assert.equal(anonymousFeedback.content, "[account_cancelled]");
-  assert.equal(anonymousFeedback.contact, null);
-  assert.equal(anonymousFeedback.userAgent, null);
+  assert.deepEqual(anonymousFeedback.map(({ type, content }) => ({ type, content })).sort((a, b) => a.content.localeCompare(b.content)), [
+    { type: "功能建议", content: plain },
+    { type: "使用问题", content: "弱网时小记保存没有结果，我以为内容丢了，所以不用了。" },
+    { type: "使用问题", content: "壁纸相关反馈" },
+  ].sort((a, b) => a.content.localeCompare(b.content)));
+  assert(anonymousFeedback.every(row => row.userId === null && row.contact === null && row.userAgent === null &&
+    !originalIds.includes(row.id) && row.createdAt.getTime() === 0));
+  assert.deepEqual(await prisma.feedback.findUnique({ where: { id: anonymousControl.id } }), anonymousControl);
+  assert.deepEqual(await prisma.feedback.findUnique({ where: { id: unrelated.feedback.id } }), unrelated.feedback);
   assert.equal(taskIds.length, 1);
   assert.equal(await drainAccountCancellationFiles(taskIds), 0);
   assert.equal(existsSync(path.join(uploadRoot, target.storageKey)), false);
@@ -182,6 +196,7 @@ try {
   }));
   assert.equal(await prisma.user.count({ where: { id: rollback.user.id, status: "ACTIVE" } }), 1);
   assert.equal(await prisma.note.count({ where: { userId: rollback.user.id } }), 1);
+  assert.deepEqual(await prisma.feedback.findUnique({ where: { id: rollback.feedback.id } }), rollback.feedback);
   assert.equal(existsSync(path.join(uploadRoot, rollback.storageKey)), true);
 
   const retryStorageKey = "retry/private-image.bin";
@@ -255,7 +270,7 @@ try {
 
   console.log(JSON.stringify({
     status: "PASS",
-    tombstone: "anonymous",
+    account: "deleted",
     relatedData: "cascade_deleted",
     feedback: "anonymized",
     privateFiles: "deleted_after_commit",
@@ -265,7 +280,10 @@ try {
 } finally {
   await prisma.accountCancellationFileDeletion.deleteMany();
   await prisma.user.deleteMany({ where: { wechatOpenid: { startsWith: "cancel-openid-" } } });
-  await prisma.feedback.deleteMany({ where: { content: { startsWith: "feedback-" } } });
+  await prisma.feedback.deleteMany({ where: { OR: [
+    { content: { startsWith: "feedback-" } }, { content: "unlinked-control" },
+    { createdAt: new Date(0), content: { in: ["建议小记支持导出。", "弱网时小记保存没有结果，我以为内容丢了，所以不用了。", "壁纸相关反馈"] } },
+  ] } });
   await prisma.$disconnect();
 }
 };

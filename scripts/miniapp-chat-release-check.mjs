@@ -143,6 +143,16 @@ assert.equal(reopenedGreetingPage.prepareMessagesForView(reopenedGreetingPage.da
 assert.equal(greetingCalls, 1);
 
 storedMessages = [];
+for (const options of [{ messageId: "deleted-guest-message" }, { date: "2026-08-25" }, { sessionId: "guest-session" }]) {
+  const historyPage = createPage();
+  historyPage.onLoad(options);
+  historyPage.loadLocalMessages();
+  await tick();
+  assert.equal(greetingCalls, 1, "Guest history must not request or save an opening greeting");
+  assert.equal(historyPage.data.showDefaultWelcome, false);
+  assert.deepEqual(storedMessages, []);
+  if (options.messageId || options.date) assert.match(historyPage.data.historyNotice, /没有找到.+聊天记录/u);
+}
 let resolveGreeting;
 greetingImpl = () => new Promise((resolve) => { resolveGreeting = resolve; });
 const racingPage = createPage();
@@ -383,6 +393,90 @@ await tick();
 assert.deepEqual(historyFromCalendar.data.messages.map((message) => message.text), [previousMessage.content]);
 assert.equal(requestsForReturn, 1, "A history entry must not request or display a return greeting");
 assert.deepEqual(chatNotices, []);
+
+const oldMessage = { ...previousMessage, createdAt: new Date(2026, 7, 25, 12).toISOString() };
+const newest = Array.from({ length: 50 }, (_, index) => ({
+  id: `newest-${index}`,
+  role: "user",
+  content: "本页的聊天内容",
+  createdAt: new Date(2026, 7, 27, 12, index).toISOString()
+}));
+const firstHistoryPage = { items: newest, total: 51, hasMore: true, nextCursor: newest[0].id };
+const requestedHistory = [];
+listMessagesImpl = async (sessionId, options) => {
+  assert.equal(sessionId, "existing-history");
+  assert.equal(options?.historyOnly, true);
+  requestedHistory.push(options.before);
+  return options.before ? { items: [oldMessage], hasMore: false } : firstHistoryPage;
+};
+
+for (const options of [{ messageId: oldMessage.id, query: "聊过" }, { date: "2026-08-25" }]) {
+  const targetPage = createPage();
+  const scrollTargets = [];
+  targetPage.scrollToInitialTarget = (target) => scrollTargets.push(target);
+  targetPage.onLoad({ sessionId: "existing-history", ...options });
+  targetPage.loadMessages();
+  await tick();
+  assert.deepEqual(requestedHistory.splice(0), [undefined, newest[0].id]);
+  assert.equal(targetPage.data.messages.length, 51);
+  assert.equal(targetPage.data.historyNotice, "");
+  assert.deepEqual(scrollTargets, [`msg-${oldMessage.id}`]);
+  if (options.messageId) {
+    const target = targetPage.data.messages.find(({ id }) => id === oldMessage.id);
+    assert.equal(target.isSelectedTarget, true);
+    assert.ok(target.parts.some(({ text, highlight }) => text === "聊过" && highlight));
+  }
+}
+
+const missingHistoryPage = createPage();
+missingHistoryPage.scrollToInitialTarget = () => assert.fail("The missing target must not jump to another message");
+missingHistoryPage.onLoad({ sessionId: "existing-history", messageId: "deleted-message" });
+missingHistoryPage.loadMessages();
+await tick();
+assert.deepEqual(requestedHistory.splice(0), [undefined, newest[0].id]);
+assert.equal(missingHistoryPage.data.messages.length, 51);
+assert.equal(missingHistoryPage.data.historyNotice, "没有找到这条聊天记录。");
+assert.equal(missingHistoryPage.data.showDefaultWelcome, false);
+
+listMessagesImpl = async (_id, options) => {
+  assert.equal(options?.before, undefined, "A blank cursor cannot start another request");
+  return { ...firstHistoryPage, nextCursor: "   " };
+};
+const blankCursorHistoryPage = createPage();
+blankCursorHistoryPage.onLoad({ sessionId: "existing-history", messageId: "some-older-message" });
+blankCursorHistoryPage.loadMessages();
+await tick();
+assert.equal(blankCursorHistoryPage.data.messages.length, 50);
+assert.match(blankCursorHistoryPage.data.historyNotice, /可以返回后再试/u);
+
+listMessagesImpl = async (_id, options) => {
+  if (options?.before) throw new Error("synthetic older page transport failure");
+  return firstHistoryPage;
+};
+const interruptedHistoryPage = createPage();
+interruptedHistoryPage.onLoad({ sessionId: "existing-history", messageId: "some-older-message" });
+interruptedHistoryPage.loadMessages();
+await tick();
+assert.equal(interruptedHistoryPage.data.messages.length, 50);
+assert.match(interruptedHistoryPage.data.historyNotice, /可以返回后再试/u);
+
+let finishOlderPage;
+let olderRequests = 0;
+listMessagesImpl = async (_id, options) => {
+  if (!options?.before) return { ...firstHistoryPage, total: 52 };
+  olderRequests += 1;
+  return new Promise((resolve) => { finishOlderPage = resolve; });
+};
+const closedHistoryPage = createPage();
+closedHistoryPage.onLoad({ sessionId: "existing-history", messageId: "some-older-message" });
+closedHistoryPage.loadMessages();
+await tick();
+closedHistoryPage.onHide();
+finishOlderPage({ items: [oldMessage], hasMore: true, nextCursor: oldMessage.id });
+await tick();
+assert.equal(olderRequests, 1);
+assert.deepEqual(closedHistoryPage.data.messages, []);
+assert.equal(closedHistoryPage.data.historyNotice, "");
 
 let resolveFailedSend;
 let capturedTurnId = "";

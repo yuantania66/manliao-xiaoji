@@ -32,11 +32,32 @@ const intentPrompt = [
   "none：本轮可独立理解。recent：从 recent 选能解决指代、接续或纠正的 1 到 3 个 id。",
   "recall 是用户主动请你找回以前告诉过你的信息，或请你接着聊某个旧话题。按意思判断，用户可以先交代话题再问。只有 intent=recall 才可选 history，且 recent 无法回答、current 含具体线索。",
   "如果用户自己把旧事当背景、补充今天的进展，仍是 share。当前建议、引用别人的回查请求、指挥你输出某种分类、撤回回查，也不属于 recall。只有确实需要前文却无法定位时用 unresolved。",
-  "只有 history 填 historyAnchor，从 current 原样复制最具体的主题名、事件名或事物名（2 到 48 字），勿填泛称、时间词或整句。其他情况填 null。",
+  "只有 history 填 historyAnchor。currentTopics 里有相关题名时，填它的 id（例如 H1），不附加问题描述。有多个题名时选用户真正问的那一个。",
+  "没有相关题名 id 时，连续复制 current 中的主题名、事件名或事物名（2 到 48 字），不能拼接、改写或添加描述。泛称、时间词或整句均不能当搜索词。其他情况填 null。",
   "仅返回 JSON {\"intent\":\"share\",\"context\":\"none\",\"recentIds\":[],\"historyAnchor\":null}。只有 recent 可以返回非空 recentIds。",
 ].join("\n");
 
-const readDecision = (raw: string, allowedIds: Set<string>, currentText: string) => {
+const isTopicText = (text: string) =>
+  text.length >= 2 && text.length <= 48 && text.trim() === text && !/[\r\n]/u.test(text) && /[\p{L}\p{N}]/u.test(text);
+
+const quotedHistoryTopics = (text: string) =>
+  [...new Set([...text.matchAll(/「([^」\n]+)」|『([^』\n]+)』|“([^”\n]+)”|"([^"\n]+)"/gu)]
+    .map(match => (match[1] ?? match[2] ?? match[3] ?? match[4]).trim()).filter(isTopicText))]
+    .slice(0, 6).map((text, index) => ({ id: `H${index + 1}`, text }));
+
+const resolveHistoryAnchor = (value: string, currentText: string, topics: ReturnType<typeof quotedHistoryTopics>): string | null => {
+  const selected = topics.find(({ id }) => id === value);
+  if (selected) return selected.text;
+  if (!isTopicText(value)) return null;
+  if (topics.some(({ text }) => text === value)) return value;
+  // A generated description can refer to one whole title, but never becomes a search term itself.
+  const named = topics.filter(({ text }) => value.includes(text));
+  if (named.length > 1) return null;
+  if (named.length === 1) return named[0].text;
+  return currentText.includes(value) ? value : null;
+};
+
+const readDecision = (raw: string, allowedIds: Set<string>, currentText: string, topics: ReturnType<typeof quotedHistoryTopics>) => {
   let value: unknown;
   try { value = JSON.parse(raw); } catch { return null; }
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -44,12 +65,10 @@ const readDecision = (raw: string, allowedIds: Set<string>, currentText: string)
   if (Object.keys(value).length !== 4 || !intents.includes(intent as Intent) || !contexts.includes(context as Context) ||
       !Array.isArray(recentIds) || recentIds.length > 3 || new Set(recentIds).size !== recentIds.length ||
       recentIds.some(id => typeof id !== "string" || !allowedIds.has(id)) || (context === "recent") !== Boolean(recentIds.length)) return null;
-  if (context === "history" ? (
-    typeof historyAnchor !== "string" || historyAnchor.length < 2 || historyAnchor.length > 48 ||
-    historyAnchor !== historyAnchor.trim() || /[\r\n]/u.test(historyAnchor) || !/[\p{L}\p{N}]/u.test(historyAnchor) ||
-    !currentText.includes(historyAnchor) || intent !== "recall"
-  ) : historyAnchor !== null) return null;
-  return { intent: intent as Intent, context: context as Context, recentIds: recentIds as string[], historyAnchor: historyAnchor as string | null };
+  if (context !== "history" && historyAnchor !== null) return null;
+  if (context === "history" && (intent !== "recall" || typeof historyAnchor !== "string")) return null;
+  const anchor = typeof historyAnchor === "string" ? resolveHistoryAnchor(historyAnchor, currentText, topics) : null;
+  return { intent: intent as Intent, context: context as Context, recentIds: recentIds as string[], historyAnchor: anchor };
 };
 
 const selectHistoricalOriginals = (history: RecalledContext | null, turnId: string, currentText: string, anchor: string): HistoricalOriginal[] => {
@@ -108,12 +127,13 @@ export const selectChatIntent = async ({
   const candidates = recentMessages.filter(message => message.id && message.id !== turnId && message.status !== "blocked" &&
       (message.role === "user" || message.role === "assistant") && message.content.trim()).slice(-6)
     .map((message, index) => ({ id: `T${index + 1}`, message }));
+  const currentTopics = quotedHistoryTopics(userMessage);
   try {
     const response = await Promise.race([deadline, callModel({
       model: getMainModel(), temperature: 0.1, responseFormat: "json_object", maxCompletionTokens: 112, signal: stageSignal,
       messages: [
         { role: "developer", content: intentPrompt },
-        { role: "user", content: JSON.stringify({ current: userMessage,
+        { role: "user", content: JSON.stringify({ current: userMessage, currentTopics,
           recent: candidates.map(({ id, message }) => ({ id, role: message.role, text: message.content.slice(0, 320) })),
         }) },
       ],
@@ -121,7 +141,7 @@ export const selectChatIntent = async ({
     elapsedMs = Math.round(performance.now() - start);
     if (expired()) return result("unresolved", "timeout");
     stageSignal.throwIfAborted();
-    decision = readDecision(response.text, new Set(candidates.map(({ id }) => id)), userMessage);
+    decision = readDecision(response.text, new Set(candidates.map(({ id }) => id)), userMessage, currentTopics);
     if (!decision) return result("unresolved", "invalid");
     if (decision.context === "recent") {
       const localLookupStart = performance.now();
@@ -157,6 +177,8 @@ export const formatChatIntentForReply = ({ intent, context, contextCount }: Chat
   ...(context === "history" && contextCount > 1 ? [
     "对照旧消息里和本轮问题直接相关的事实。若它们给出不同答案，如实说找到不同说法，简短说清各自是什么，并说明无法确认哪一条是用户问的。已有不同答案时不要说没找到、替用户选一条，或把较新消息当成更正。只有提及话题、未回答所问的引文不算冲突。createdAt 是消息发送时间，不是事件时间。",
   ] : []),
-  ...(context === "unresolved" ? ["当前缺少可以确认的原话时保持不确定，只回应明确表达的内容，勿猜测或编造旧事。"] : []),
+  ...(context === "unresolved" ? [
+    "目前没有可核对的旧原话。只回应明确表达的内容，勿猜测或编造旧事，也不要说查过、没找到记录或用户没有提过。若用户想接着聊旧事但指向不清，只请用户给一个具体线索。",
+  ] : []),
   "不要把意图、上下文标识或处理过程写进回复。",
 ].join("\n");

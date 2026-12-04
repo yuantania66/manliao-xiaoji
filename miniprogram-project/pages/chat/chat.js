@@ -49,6 +49,8 @@ const systemMessageForView = (message) => message && message.id && message.conte
       ...(hasAssistantSupport(message) ? { supportFromAssistant: true } : {})
     }
   : null;
+const hasHistoryTarget = ({ targetDate, targetMessageId }) => Boolean(targetDate || targetMessageId);
+const isHistoryEntry = (data) => Boolean(data.targetSessionId || hasHistoryTarget(data));
 const OPENING_INVITATION = "可以从一点点开始";
 const isProactiveGreeting = (message) => message.role === "assistant" && (
   message.interactionMoveEnvelope?.origin?.kind === "proactive_greeting" ||
@@ -217,6 +219,7 @@ Page({
     openingInvitation: OPENING_INVITATION + "。",
     hasPendingTurn: false,
     isReconcilingTurn: false,
+    historyNotice: "",
     targetSessionId: "",
     targetMessageId: "",
     targetDate: "",
@@ -397,34 +400,65 @@ Page({
     this.stopPendingPolling();
     const pending = readPendingChatTurn(pendingOwner(authority));
     // A direct history link must not be silently redirected to a different pending session.
-    const recoverHere = pending && (!this.data.targetSessionId || this.data.targetSessionId === pending.sessionId);
-    this.setData({ dataMode, statusText: "", replyStatusText: pending ? "发送状态暂时无法确认，请查询结果。" : "",
+    const recoverHere = pending && (!isHistoryEntry(this.data) || this.data.targetSessionId === pending.sessionId);
+    this.setData({ dataMode, statusText: "", historyNotice: "", replyStatusText: pending ? "发送状态暂时无法确认，请查询结果。" : "",
       messages: [], isEmpty: true, isGreetingLoading: dataMode === "authenticated",
       showDefaultWelcome: false,
       hasPendingTurn: Boolean(pending), isReconcilingTurn: false, scrollTarget: "", scrollTop: 0 });
     if (dataMode === "authenticated") {
       const loadSession = recoverHere ? Promise.resolve({ id: pending.sessionId }) : this.data.targetSessionId
         ? Promise.resolve({ id: this.data.targetSessionId }) : this.ensureAuthenticatedSession(authority);
-      loadSession.then((session) => {
+      loadSession.then(async (session) => {
         if (!isCurrent()) throw staleChatAuthority();
         this.bindAuthenticatedSession(authority, session);
         if (recoverHere) return this.reconcilePendingTurn(authority);
-        return listMessages(session.id, { historyOnly: true }).then((data) => {
-          if (!isCurrent()) return;
-          this.showRemoteMessages(data, isCurrent);
-          // Only the ordinary entry may request a due greeting. History links remain read-only.
-          if (!pending && !this.data.targetSessionId && !this.data.targetMessageId && !this.data.targetDate) {
-            this.loadDueGreeting(authority, generation, revision);
-          }
-        });
-      }).catch(() => {
+
+        const firstPage = await listMessages(session.id, { historyOnly: true });
         if (!isCurrent()) return;
+        const data = await this.readTargetHistory(session.id, firstPage, isCurrent);
+        if (!isCurrent()) return;
+        this.showRemoteMessages(data, isCurrent);
+
+        // Only ordinary entries may generate a greeting.
+        if (!pending && !isHistoryEntry(this.data)) this.loadDueGreeting(authority, generation, revision);
+      }).catch((error) => {
+        if (!isCurrent()) return;
+        if (isHistoryEntry(this.data) && error?.statusCode === 404) {
+          this.setData({ isGreetingLoading: false, historyNotice: "没有找到这段聊天记录。" });
+          return;
+        }
         this.setData({ isGreetingLoading: false, replyStatusText: "聊天暂时无法加载，请稍后重试。" });
       });
       return;
     }
     if (dataMode === "guest") { this.loadLocalMessages(); return; }
     this.setData({ sessionId: "", statusText: "请先登录，或在首页选择游客模式。" });
+  },
+
+  async readTargetHistory(sessionId, firstPage, isCurrent) {
+    if (!hasHistoryTarget(this.data) || !firstPage.hasMore) return firstPage;
+    const items = [...(firstPage.items || [])];
+    // The first response's count bounds the scan. A repeated cursor is invalid even if it claims more records.
+    let remaining = Number.isSafeInteger(firstPage.total) ? firstPage.total - items.length : 0;
+    const cursors = new Set();
+    let page = firstPage;
+    while (isCurrent() && page.hasMore && remaining > 0 && !this.getInitialScrollTarget(items)) {
+      const before = page.nextCursor;
+      if (typeof before !== "string" || !before.trim() || cursors.has(before)) break;
+      cursors.add(before);
+      try {
+        const older = await listMessages(sessionId, { historyOnly: true, before });
+        if (!isCurrent()) return firstPage;
+        if (!older.items?.length && older.hasMore) break;
+        page = older;
+        items.push(...(page.items || []));
+        remaining -= page.items?.length || 0;
+      } catch {
+        // A failed older page does not invalidate records already loaded.
+        break;
+      }
+    }
+    return { ...firstPage, items, hasMore: page.hasMore };
   },
 
   showRemoteMessages(data, isCurrent, pending = null, includeReturnGreeting = false) {
@@ -441,9 +475,11 @@ Page({
       messages.push(withTimeLabel({ id: `local-${pending.turnId}`, role: "user", text: pending.content, createdAt: pending.createdAt }));
     }
     const sorted = sortByTime(messages);
+    const scrollTarget = this.getInitialScrollTarget(sorted);
     this.setData({ messages: this.prepareMessagesForView(sorted), isEmpty: !sorted.length,
-      isGreetingLoading: false, showDefaultWelcome: !sorted.length, scrollTarget: "" }, () => {
-      if (isCurrent()) this.scrollToInitialTarget(this.getInitialScrollTarget(sorted));
+      historyNotice: this.getHistoryNotice(scrollTarget, data.hasMore),
+      isGreetingLoading: false, showDefaultWelcome: !sorted.length && !isHistoryEntry(this.data), scrollTarget: "" }, () => {
+      if (isCurrent() && scrollTarget) this.scrollToInitialTarget(scrollTarget);
     });
   },
 
@@ -495,7 +531,12 @@ Page({
     };
     this.setData({ hasPendingTurn: true, isReconcilingTurn: true });
     const flight = { authority, promise: null };
-    flight.promise = listMessages(pending.sessionId, { historyOnly: true, turnId: pending.turnId }).then((data) => {
+    flight.promise = listMessages(pending.sessionId, { historyOnly: true, turnId: pending.turnId }).then(async (firstPage) => {
+      if (!isCurrent()) return;
+      const sameSession = authority.sessionId === pending.sessionId;
+      const data = sameSession && hasHistoryTarget(this.data)
+        ? await this.readTargetHistory(pending.sessionId, firstPage, () => isCurrent() && isCurrentView())
+        : firstPage;
       if (!isCurrent()) return;
       const result = data && data.turnResult;
       const terminal = result && result.turnId === pending.turnId && result.userMessage &&
@@ -503,7 +544,7 @@ Page({
         (result.status === "committed" && result.assistantMessage && result.assistantMessage.content ||
           result.status === "failed" && result.systemMessage && result.systemMessage.content);
       // Keep the inspected history session visible when querying another session's pending turn.
-      if (authority.sessionId === pending.sessionId) {
+      if (sameSession && isCurrentView()) {
         this.showRemoteMessages(data, terminal ? isCurrentView : isCurrent, terminal ? null : pending);
       }
       if (terminal) {
@@ -536,17 +577,18 @@ Page({
     this.setData({
       messages: this.prepareMessagesForView(messages),
       isEmpty: messages.length === 0,
+      historyNotice: this.getHistoryNotice(scrollTarget),
       isGreetingLoading: false,
       showDefaultWelcome: false,
       scrollTarget: ""
     }, () => {
-      if (isCurrent()) this.scrollToInitialTarget(scrollTarget);
+      if (isCurrent() && scrollTarget) this.scrollToInitialTarget(scrollTarget);
     });
-    if (messages.length === 0) this.loadInitialGuestGreeting();
+    if (messages.length === 0 && !isHistoryEntry(this.data)) this.loadInitialGuestGreeting();
   },
 
   loadInitialGuestGreeting() {
-    if (this.guestGreetingPending || readChatMessages().length > 0) return;
+    if (isHistoryEntry(this.data) || this.guestGreetingPending || readChatMessages().length > 0) return;
     const authority = this.captureGuestPageAuthority();
     const requestId = ++this.guestGreetingRequestId;
     const isCurrent = () => requestId === this.guestGreetingRequestId && this.isCurrentGuestPageAuthority(authority);
@@ -600,7 +642,7 @@ Page({
   prepareMessagesForView(messages) {
     const targetMessageId = this.data.targetMessageId;
     const query = this.data.searchQuery;
-    const isOrdinaryEntry = !this.data.targetSessionId && !targetMessageId && !this.data.targetDate;
+    const isOrdinaryEntry = !isHistoryEntry(this.data);
     return applyTimeDividers(messages).map((message, index) => ({
       ...message,
       showOpeningInvitation: isOrdinaryEntry && index === 0 &&
@@ -684,8 +726,8 @@ Page({
 
   getInitialScrollTarget(messages) {
     const targetMessageId = this.data.targetMessageId;
-    if (targetMessageId && messages.some((message) => message.id === targetMessageId)) {
-      return `msg-${targetMessageId}`;
+    if (targetMessageId) {
+      return messages.some((message) => message.id === targetMessageId) ? `msg-${targetMessageId}` : "";
     }
 
     const targetDate = this.data.targetDate;
@@ -694,7 +736,13 @@ Page({
       if (firstMessageOfDay) return `msg-${firstMessageOfDay.id}`;
     }
 
-    return "chat-bottom";
+    return hasHistoryTarget(this.data) ? "" : "chat-bottom";
+  },
+
+  getHistoryNotice(scrollTarget, hasMore) {
+    if (scrollTarget) return "";
+    if (hasMore) return "暂时没能定位到这段聊天，可以返回后再试。";
+    return this.data.targetMessageId ? "没有找到这条聊天记录。" : "没有找到这一天的聊天记录。";
   },
 
   onMessagesScroll(event) {

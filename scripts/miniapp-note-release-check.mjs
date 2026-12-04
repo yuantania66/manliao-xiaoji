@@ -753,4 +753,209 @@ try {
   require.cache[wallpaperClientPath] = wallpaperClientModule;
 }
 
+
+// Exercise detail, local persistence and explicit wallpaper/album controls through actual page handlers.
+const detailRequests = [];
+const detailNotices = [];
+const detailModals = [];
+const detailNavigation = [];
+const detailPreviews = [];
+let detailPageDefinition;
+let failGuestRead = false;
+let failGuestWrite = false;
+let albumError = "";
+global.Page = (page) => { detailPageDefinition = page; };
+require("../miniprogram-project/pages/note-detail/note-detail.js");
+const imageUrl = "https://example.invalid/fixture-image";
+const detailFixture = { id: "note-a", content: "A 的合成小记", mediaUrls: [imageUrl], moodName: "晴朗", moodIcon: "sunny" };
+const createDetailPage = (id = detailFixture.id) => {
+  const page = { ...detailPageDefinition, data: { ...detailPageDefinition.data } };
+  page.setData = (next) => Object.assign(page.data, next);
+  page.onLoad({ id });
+  page.onShow();
+  return page;
+};
+const completeDetailRequest = (method, expectedUser, response = detailFixture) => {
+  const pending = detailRequests.shift();
+  assert.equal(pending.method, method);
+  assert.equal(pending.header.Authorization, `Bearer ${expectedUser}`);
+  pending.success({ statusCode: 200, data: { ok: true, data: response } });
+};
+global.getCurrentPages = () => [{}, {}];
+global.wx = {
+  ...originalWx,
+  getStorageSync(key) {
+    if (failGuestRead && key === "xinqingMiniGuestNotes") throw new Error("simulated local read failure");
+    return originalWx.getStorageSync(key);
+  },
+  setStorageSync(key, value) {
+    if (failGuestWrite && key === "xinqingMiniGuestNotes") throw new Error("simulated local write failure");
+    originalWx.setStorageSync(key, value);
+  },
+  getSystemInfoSync: () => ({ windowWidth: 375, windowHeight: 800, screenHeight: 812 }),
+  request: (request) => detailRequests.push(request),
+  showToast: ({ title }) => detailNotices.push(title),
+  showModal: (options) => detailModals.push(options),
+  navigateBack: () => detailNavigation.push("back"),
+  previewImage: (options) => detailPreviews.push(options),
+  navigateTo: ({ url }) => detailNavigation.push(url),
+  getFileSystemManager: () => ({ accessSync() {} }),
+  saveImageToPhotosAlbum: ({ success, fail }) => albumError ? fail({ errMsg: albumError }) : success(),
+};
+
+signInForSearch("note-a-owner");
+const lateDetail = createDetailPage();
+lateDetail.onHide();
+signInForSearch("note-b-owner");
+lateDetail.onShow();
+completeDetailRequest("GET", "note-a-owner");
+await settleSearch();
+assert.equal(lateDetail.data.note, null);
+assert.match(lateDetail.data.statusText, /身份已变化/);
+assert.equal(detailRequests.length, 0, "Returning to an old detail must not fetch A's note using B's credential");
+
+signInForSearch("note-a-owner");
+const editingDetail = createDetailPage();
+completeDetailRequest("GET", "note-a-owner");
+await settleSearch();
+assert.equal(editingDetail.data.note.mood.desc, "轻松");
+editingDetail.previewImage({ currentTarget: { dataset: { url: imageUrl } } });
+assert.deepEqual(detailPreviews.pop(), { current: imageUrl, urls: [imageUrl] });
+editingDetail.openWallpaper();
+assert.match(detailNavigation.pop(), /wallpaperId=note-a/);
+editingDetail.onHide();
+editingDetail.onShow();
+const oldDetailRefresh = detailRequests.shift();
+assert.equal(oldDetailRefresh.method, "GET");
+editingDetail.startEditing();
+editingDetail.onEditInput({ detail: { value: "同一账号编辑" } });
+editingDetail.saveEdit();
+editingDetail.onHide();
+editingDetail.onShow();
+assert.equal(editingDetail.data.isUpdating, true, "Briefly hiding the same detail does not release the pending PATCH");
+editingDetail.saveEdit();
+assert.equal(detailRequests.length, 1, "Resume must not start a stale GET or duplicate the PATCH");
+completeDetailRequest("PATCH", "note-a-owner", { ...detailFixture, content: "同一账号编辑" });
+oldDetailRefresh.success({ statusCode: 200, data: { ok: true, data: detailFixture } });
+await settleSearch();
+assert.equal(editingDetail.data.note.content, "同一账号编辑", "An older GET cannot replace the saved edit");
+assert.deepEqual(editingDetail.data.note.images, [{ url: imageUrl }]);
+assert.equal(editingDetail.data.isUpdating, false);
+editingDetail.startEditing();
+editingDetail.onEditInput({ detail: { value: "同账号在隐藏期间保存成功" } });
+editingDetail.saveEdit();
+editingDetail.onHide();
+const hiddenEditReceipt = { ...detailFixture, content: "同账号在隐藏期间保存成功" };
+completeDetailRequest("PATCH", "note-a-owner", hiddenEditReceipt);
+await settleSearch();
+assert.equal(editingDetail.data.isUpdating, false);
+editingDetail.onShow();
+completeDetailRequest("GET", "note-a-owner", hiddenEditReceipt);
+await settleSearch();
+assert.equal(editingDetail.data.note.content, hiddenEditReceipt.content);
+editingDetail.startEditing();
+editingDetail.onEditInput({ detail: { value: "迟到的旧账号编辑" } });
+editingDetail.saveEdit();
+signInForSearch("note-b-owner");
+completeDetailRequest("PATCH", "note-a-owner");
+await settleSearch();
+assert.equal(editingDetail.data.note, null);
+assert.equal(editingDetail.data.editContent, "");
+editingDetail.saveEdit();
+editingDetail.previewImage({ currentTarget: { dataset: { url: imageUrl } } });
+editingDetail.openWallpaper();
+assert.equal(detailRequests.length + detailPreviews.length + detailNavigation.length, 0);
+
+signInForSearch("note-a-owner");
+const deletingDetail = createDetailPage();
+completeDetailRequest("GET", "note-a-owner");
+await settleSearch();
+deletingDetail.deleteCurrentNote();
+detailModals.shift().success({ confirm: false });
+assert.equal(detailRequests.length, 0);
+deletingDetail.deleteCurrentNote();
+detailModals.shift().success({ confirm: true });
+completeDetailRequest("DELETE", "note-a-owner", {});
+await settleSearch();
+signInForSearch("note-b-owner");
+await new Promise((resolve) => setTimeout(resolve, 370));
+assert.equal(detailNavigation.length, 0, "An old deletion must never navigate the new viewer");
+assert.equal(deletingDetail.data.note, null);
+assert.equal(deletingDetail.data.isDeleting, false);
+
+signInForSearch("note-a-owner");
+const pendingModalDetail = createDetailPage();
+completeDetailRequest("GET", "note-a-owner");
+await settleSearch();
+pendingModalDetail.deleteCurrentNote();
+signInForSearch("note-b-owner");
+detailModals.shift().success({ confirm: true });
+assert.equal(detailRequests.length, 0, "A confirmation opened under A must never send DELETE using B's credential");
+assert.equal(pendingModalDetail.data.note, null);
+
+auth.clearAuth();
+auth.enterGuest();
+const guestUnwrittenNote = local.createNote({ content: "删除失败时仍可读的小记" });
+const guestCompanionNote = { ...guestUnwrittenNote, id: "guest-other-note", content: "用户未选择删除的另一条" };
+const allGuestNotes = [guestCompanionNote, ...local.readNotes()];
+assert(local.writeNotes(allGuestNotes));
+const guestDetail = createDetailPage(guestUnwrittenNote.id);
+for (const legacyNotes of [undefined, [{ ...guestUnwrittenNote, content: "旧游客缓存中的同 ID" }]]) {
+  storage.set("xinqingMiniNotes", legacyNotes);
+  failGuestRead = true;
+  guestDetail.deleteCurrentNote();
+  detailModals.shift().success({ confirm: true });
+  await settleSearch();
+  failGuestRead = false;
+  assert.deepEqual(local.readNotes(), allGuestNotes, "A transient read failure must not replace the note collection");
+  assert.deepEqual(storage.get("xinqingMiniNotes"), legacyNotes, "A read fault must not trigger legacy migration");
+  assert.equal(guestDetail.data.note.id, guestUnwrittenNote.id);
+  assert.equal(guestDetail.data.isDeleting, false);
+  assert.match(detailNotices.at(-1), /暂时读不到/);
+}
+storage.delete("xinqingMiniNotes");
+failGuestWrite = true;
+guestDetail.deleteCurrentNote();
+detailModals.shift().success({ confirm: true });
+await settleSearch();
+assert.match(detailNotices.at(-1), /原记录还在/);
+assert.equal(guestDetail.data.isDeleting, false);
+assert.equal(guestDetail.data.note.id, guestUnwrittenNote.id);
+assert(local.readNotes().some(({ id }) => id === guestUnwrittenNote.id));
+
+const wallpaperPage = createNotePage();
+wallpaperPage.createSlipImage = async (forShare) => forShare ? "/user-data/share.png" : "/user-data/wallpaper.png";
+await wallpaperPage.onLoad({ wallpaperId: guestUnwrittenNote.id });
+assert.match(wallpaperPage.data.shareError, /重试/);
+failGuestWrite = false;
+await wallpaperPage.prepareSlipShare();
+assert.equal(wallpaperPage.data.shareReady, true, "A failed first generation can be retried without reopening");
+assert.equal(wallpaperPage.data.wallpaperRevision, 0);
+assert.equal(local.readNotes().find(({ id }) => id === guestUnwrittenNote.id).wallpaperState.schemaVersion, 1);
+albumError = "saveImageToPhotosAlbum:fail cancel";
+await wallpaperPage.saveImage();
+assert.equal(wallpaperPage.data.slipFeedback, "已取消保存");
+albumError = "saveImageToPhotosAlbum:fail auth deny";
+await wallpaperPage.saveImage();
+assert.equal(detailModals.pop().title, "需要相册权限");
+albumError = "saveImageToPhotosAlbum:fail I/O error";
+await wallpaperPage.saveImage();
+assert.equal(detailNotices.at(-1), "保存失败");
+albumError = "";
+await wallpaperPage.saveImage();
+assert.equal(detailNotices.at(-1), "已保存到相册");
+
+guestDetail.deleteCurrentNote();
+detailModals.shift().success({ confirm: true });
+await settleSearch();
+assert.equal(detailNotices.at(-1), "已删除");
+assert.deepEqual(local.readNotes(), allGuestNotes.filter(({ id }) => id !== guestUnwrittenNote.id),
+  "After recovery only the original target is removed");
+await new Promise((resolve) => setTimeout(resolve, 370));
+assert.deepEqual(detailNavigation, ["back"], "A successful same-identity deletion returns to the list");
+
+const { moods, getSavedNoteMood } = require("../miniprogram-project/utils/note-mood.js");
+for (const mood of moods) assert.deepEqual(getSavedNoteMood(mood.name, mood.icon), mood);
+assert.equal(getSavedNoteMood("阴天", "cloud").desc, "压抑", "Legacy web icon names use the same Chinese description");
+
 console.log("Miniapp note release check passed.");

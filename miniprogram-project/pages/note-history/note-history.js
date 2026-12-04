@@ -2,6 +2,7 @@ const { readNotes } = require("../../utils/local-data");
 const { captureIdentityAuthority, isCurrentIdentityAuthority, isCurrentAuthFailure } = require("../../utils/auth");
 const { listAllNotes } = require("../../api/notes");
 const { getSafeLayout } = require("../../utils/layout");
+const { getSavedNoteMood } = require("../../utils/note-mood");
 
 const { downloadNoteMedia, discardTempMedia } = require("../../utils/note-media");
 const { isOwnerPreview } = require("../../utils/owner-preview");
@@ -22,7 +23,7 @@ const normalizeRemoteNote = (note) => ({
   content: note.content,
   dateKey: note.recordDate,
   dateLabel: note.recordDate || note.createdAt,
-  mood: note.moodName ? { name: note.moodName, desc: note.moodIcon || "" } : null,
+  mood: getSavedNoteMood(note.moodName, note.moodIcon),
   images: Array.isArray(note.mediaUrls) ? note.mediaUrls.map((url) => ({ url })).slice(0, 9) : [],
   title: titleOf(note.content, note)
 });

@@ -1,10 +1,12 @@
 const { isOwnerPreview } = require("../../utils/owner-preview");
 const { downloadNoteMedia, discardTempMedia } = require("../../utils/note-media");
-const { captureAuthAuthority, isCurrentAuthAuthority } = require("../../utils/auth");
-const { readNotes, writeNotes, updateNote: updateLocalNote } = require("../../utils/local-data");
-const { getDataMode } = require("../../utils/auth");
+const { captureIdentityAuthority, isCurrentIdentityAuthority } = require("../../utils/auth");
+const { readNotes, deleteGuestNote, updateNote: updateLocalNote } = require("../../utils/local-data");
+const { getSavedNoteMood } = require("../../utils/note-mood");
 const { getNote, updateNote, deleteNote } = require("../../api/notes");
 const { getSafeLayout } = require("../../utils/layout");
+
+const IDENTITY_CHANGED = "身份已变化，请返回后重新打开小记。";
 
 const asMediaItems = (items = []) => {
   if (!Array.isArray(items)) return [];
@@ -38,7 +40,7 @@ const normalizeRemoteNote = (note) => ({
   content: note.content || "",
   dateKey: note.dateKey || (/^\d{4}-\d{2}-\d{2}$/.test(note.recordDate || "") ? note.recordDate : ""),
   dateLabel: note.dateLabel || note.recordDate || note.createdAt,
-  mood: note.moodName ? { name: note.moodName, desc: note.moodIcon || "" } : note.mood || null,
+  mood: getSavedNoteMood(note.moodName, note.moodIcon) || note.mood || null,
   images: mediaFrom(note, ["mediaUrls", "images", "imageUrls", "photos", "mediaImages"]),
   videos: []
 });
@@ -76,19 +78,47 @@ Page({
   onLoad(options) {
     this.noteId = options.id || "";
     this.returnDate = options.date || "";
+    this.detailIdentity = captureIdentityAuthority();
     this.updateSafeLayout();
     if (!isOwnerPreview()) this.loadNote();
   },
 
-  onShow() { if (isOwnerPreview()) this.loadNote(); },
-
-  onHide() {
-    if (!isOwnerPreview()) return;
-    this.mediaGeneration = (this.mediaGeneration || 0) + 1;
-    this.setData({ note: null, mediaError: "" });
+  onShow() {
+    const wasHidden = this.detailHidden;
+    this.detailHidden = false;
+    if (this.ensureDetailIdentity() && (wasHidden || isOwnerPreview())) this.loadNote();
   },
 
-  onUnload() { this.mediaGeneration = (this.mediaGeneration || 0) + 1; this.releaseMedia(); },
+  onHide() {
+    this.detailHidden = true;
+    const mutationPending = this.data.isUpdating || this.data.isDeleting;
+    if (!mutationPending) this.mediaGeneration = (this.mediaGeneration || 0) + 1;
+    this.setData({ isMenuOpen: false,
+      ...(isOwnerPreview() && !mutationPending ? { note: null, mediaError: "" } : {}) });
+  },
+
+  onUnload() {
+    this.detailHidden = true;
+    this.mediaGeneration = (this.mediaGeneration || 0) + 1;
+    this.releaseMedia();
+  },
+
+  ensureDetailIdentity() {
+    if (isCurrentIdentityAuthority(this.detailIdentity)) return true;
+    this.mediaGeneration = (this.mediaGeneration || 0) + 1;
+    this.releaseMedia();
+    this.setData({ note: null, editContent: "", isEditing: false, isUpdating: false, isDeleting: false,
+      isMenuOpen: false, mediaError: "", statusText: IDENTITY_CHANGED });
+    return false;
+  },
+
+  isCurrentDetailSession(generation) {
+    return generation === this.mediaGeneration && this.ensureDetailIdentity();
+  },
+
+  isCurrentDetail(generation = this.mediaGeneration) {
+    return !this.detailHidden && this.isCurrentDetailSession(generation);
+  },
 
   releaseMedia() {
     (this.mediaPaths || []).forEach(discardTempMedia);
@@ -100,7 +130,7 @@ Page({
     const images = await Promise.all(note.images.map(async (item) => {
       try {
         const url = await downloadNoteMedia(item.url, authority);
-        if (generation !== this.mediaGeneration || !isCurrentAuthAuthority(authority)) {
+        if (generation !== this.mediaGeneration || !isCurrentIdentityAuthority(this.detailIdentity)) {
           discardTempMedia(url);
           return { ...item, url: "" };
         }
@@ -117,8 +147,8 @@ Page({
   },
 
   loadNote() {
-    const dataMode = getDataMode();
-    const authority = captureAuthAuthority();
+    if (!this.isCurrentDetail() || this.data.isUpdating || this.data.isDeleting) return;
+    const { auth: authority, guest } = this.detailIdentity;
     const generation = (this.mediaGeneration || 0) + 1;
     this.mediaGeneration = generation;
     if (isOwnerPreview()) { this.releaseMedia(); this.setData({ note: null, mediaError: "" }); }
@@ -127,17 +157,16 @@ Page({
       return;
     }
 
-    if (dataMode === "authenticated") {
+    if (authority) {
       getNote(this.noteId)
         .then(async (remoteNote) => {
-          if (isOwnerPreview() && (generation !== this.mediaGeneration || !isCurrentAuthAuthority(authority))) return;
+          if (!this.isCurrentDetail(generation)) return;
           const note = await this.prepareNoteMedia(withViewFlags(normalizeRemoteNote(remoteNote)), authority, generation);
-          if (isOwnerPreview() && (generation !== this.mediaGeneration || !isCurrentAuthAuthority(authority))) return;
-          this.mediaAuthority = authority;
+          if (!this.isCurrentDetail(generation)) return;
           this.setData({ note, statusText: "", mediaError: note.images.some(item => !item.url) ? "部分图片加载失败，点击重试" : "" });
         })
         .catch((error) => {
-          if (isOwnerPreview() && (generation !== this.mediaGeneration || !isCurrentAuthAuthority(authority))) return;
+          if (!this.isCurrentDetail(generation)) return;
           const message = error.message || "小记加载失败，请稍后再试";
           this.setData({ note: null, statusText: message });
           wx.showToast({ title: message, icon: "none" });
@@ -145,7 +174,7 @@ Page({
       return;
     }
 
-    if (dataMode === "guest") {
+    if (guest) {
       this.loadLocal(this.noteId);
       return;
     }
@@ -185,14 +214,12 @@ Page({
   },
 
   previewImage(event) {
-    if (isOwnerPreview() && !isCurrentAuthAuthority(this.mediaAuthority)) {
-      this.releaseMedia(); this.setData({ note: null }); return;
-    }
+    if (!this.isCurrentDetail()) return;
     const current = event.currentTarget.dataset.url;
     const urls = ((this.data.note && this.data.note.images) || [])
       .map((item) => item.url)
       .filter(Boolean);
-    if (!current || urls.length === 0) return;
+    if (!current || !urls.includes(current)) return;
     wx.previewImage({
       current,
       urls
@@ -200,53 +227,59 @@ Page({
   },
 
   toggleMenu() {
+    if (!this.isCurrentDetail()) return;
     this.setData({ isMenuOpen: !this.data.isMenuOpen });
   },
 
   closeMenu() {
-    this.setData({ isMenuOpen: false });
+    if (this.isCurrentDetail()) this.setData({ isMenuOpen: false });
   },
 
   openWallpaper() {
-    if (!this.data.note || this.data.isUpdating || this.data.isDeleting) return;
-    if (getDataMode() === "authenticated" && !isCurrentAuthAuthority(this.mediaAuthority)) return;
+    if (!this.isCurrentDetail() || !this.data.note || this.data.isUpdating || this.data.isDeleting) return;
     this.setData({ isMenuOpen: false });
     wx.navigateTo({ url: `/pages/note/note?wallpaperId=${encodeURIComponent(this.data.note.id)}` });
   },
 
   startEditing() {
-    if (!this.data.note || this.data.isUpdating) return;
+    if (!this.isCurrentDetail() || !this.data.note || this.data.isUpdating || this.data.isDeleting) return;
     this.setData({ isMenuOpen: false, isEditing: true, editContent: this.data.note.content || "", statusText: "" });
   },
 
-  cancelEditing() { if (!this.data.isUpdating) this.setData({ isEditing: false, editContent: "" }); },
+  cancelEditing() {
+    if (this.isCurrentDetail() && !this.data.isUpdating) this.setData({ isEditing: false, editContent: "" });
+  },
 
-  onEditInput(event) { this.setData({ editContent: event.detail.value }); },
+  onEditInput(event) {
+    if (this.isCurrentDetail() && this.data.isEditing) this.setData({ editContent: event.detail.value });
+  },
 
   saveEdit() {
-    if (!this.data.note || this.data.isUpdating) return;
+    if (!this.isCurrentDetail() || !this.data.note || !this.data.isEditing || this.data.isUpdating || this.data.isDeleting) return;
     const content = this.data.editContent.trim();
     if (!content && !this.data.note.hasImages) { this.setData({ statusText: "小记内容不能为空。" }); return; }
     if (content === (this.data.note.content || "")) { this.setData({ isEditing: false, editContent: "" }); return; }
-    const dataMode = getDataMode();
-    if (dataMode === "none") { this.setData({ statusText: "登录状态已失效，请重新登录后再保存。" }); return; }
+    const { auth: authority, guest } = this.detailIdentity;
+    if (!authority && !guest) return;
+    const generation = ++this.mediaGeneration;
     this.setData({ isUpdating: true, statusText: "" });
-    const update = dataMode === "authenticated" ? updateNote(this.data.note.id, content) : Promise.resolve(updateLocalNote(this.data.note.id, content));
-    const authority = captureAuthAuthority();
-    const generation = this.mediaGeneration;
+    const update = authority ? updateNote(this.data.note.id, content) : Promise.resolve(updateLocalNote(this.data.note.id, content));
     update.then(async (saved) => {
-      if (isOwnerPreview() && (generation !== this.mediaGeneration || !isCurrentAuthAuthority(authority))) return;
+      if (!this.isCurrentDetailSession(generation)) return;
       if (!saved) throw new Error("小记不存在");
-      const note = await this.prepareNoteMedia(withViewFlags(dataMode === "authenticated" ? normalizeRemoteNote(saved) : normalizeLocalNote(saved)), authority, generation);
-      if (isOwnerPreview() && (generation !== this.mediaGeneration || !isCurrentAuthAuthority(authority))) return;
+      const note = await this.prepareNoteMedia(withViewFlags(authority ? normalizeRemoteNote(saved) : normalizeLocalNote(saved)), authority, generation);
+      if (!this.isCurrentDetailSession(generation)) return;
       this.setData({ note, isEditing: false, editContent: "", statusText: "", mediaError: note.images.some(item => !item.url) ? "部分图片加载失败，点击重试" : "" });
     }).catch((error) => {
-      this.setData({ statusText: error.message || "修改失败，请稍后再试" });
-    }).finally(() => this.setData({ isUpdating: false }));
+      if (this.isCurrentDetailSession(generation)) this.setData({ statusText: error.message || "修改失败，请稍后再试" });
+    }).finally(() => {
+      if (this.isCurrentDetailSession(generation)) this.setData({ isUpdating: false });
+    });
   },
 
   deleteCurrentNote() {
-    if (!this.data.note || this.data.isDeleting) return;
+    if (!this.isCurrentDetail() || !this.data.note || this.data.isDeleting || this.data.isUpdating) return;
+    const generation = this.mediaGeneration;
 
     wx.showModal({
       title: "删除小记",
@@ -255,41 +288,43 @@ Page({
       confirmColor: "#b2776c",
       cancelText: "取消",
       success: (result) => {
-        if (!result.confirm) return;
+        if (!result.confirm || !this.isCurrentDetail(generation)) return;
         this.performDelete();
       }
     });
   },
 
   performDelete() {
-    const dataMode = getDataMode();
+    if (!this.isCurrentDetail() || !this.data.note || this.data.isDeleting || this.data.isUpdating) return;
+    const { auth, guest } = this.detailIdentity;
+    if (!auth && !guest) return;
     const noteId = this.data.note.id;
-    const remove = dataMode === "authenticated"
-      ? deleteNote(noteId)
-      : Promise.resolve().then(() => {
-        writeNotes(readNotes().filter((item) => item.id !== noteId));
-      });
+    const generation = ++this.mediaGeneration;
+    this.setData({ isDeleting: true, isMenuOpen: false, statusText: "" });
+    const remove = auth ? deleteNote(noteId) : Promise.resolve().then(() => {
+      if (this.isCurrentDetailSession(generation)) deleteGuestNote(noteId);
+    });
 
-    this.setData({ isDeleting: true, isMenuOpen: false });
-    remove
-      .then(() => {
-        wx.showToast({ title: "已删除", icon: "none" });
-        setTimeout(() => {
-          const pages = getCurrentPages();
-          if (pages.length > 1) {
-            wx.navigateBack();
-          } else {
-            wx.redirectTo({ url: this.getHistoryUrl() });
-          }
-        }, 350);
-      })
-      .catch((error) => {
-        const message = error.message || "删除失败，请稍后再试";
-        wx.showToast({ title: message, icon: "none" });
-        this.setData({ statusText: message });
-      })
-      .finally(() => {
-        this.setData({ isDeleting: false });
-      });
+    remove.then(() => {
+      if (!this.isCurrentDetailSession(generation)) return;
+      if (this.detailHidden) {
+        this.setData({ isDeleting: false, note: null, statusText: "已删除" });
+        return;
+      }
+      wx.showToast({ title: "已删除", icon: "none" });
+      setTimeout(() => {
+        if (!this.isCurrentDetailSession(generation)) return;
+        const fallback = this.getHistoryUrl();
+        this.setData({ isDeleting: false, note: null });
+        if (this.detailHidden) return;
+        if (getCurrentPages().length > 1) wx.navigateBack();
+        else wx.redirectTo({ url: fallback });
+      }, 350);
+    }).catch((error) => {
+      if (!this.isCurrentDetailSession(generation)) return;
+      const message = error.message || "删除失败，请稍后再试";
+      if (!this.detailHidden) wx.showToast({ title: message, icon: "none" });
+      this.setData({ isDeleting: false, statusText: message });
+    });
   }
 });

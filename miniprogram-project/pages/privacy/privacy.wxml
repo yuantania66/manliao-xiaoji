@@ -1,5 +1,5 @@
 <view class="page page-with-fixed-back">
-  <navigator url="/pages/settings/settings" class="back fixed-back" style="top: {{backTop}}px;" hover-class="none">‹ 返回</navigator>
+  <view bindtap="goBack" role="button" class="back fixed-back" style="top: {{backTop}}px;" hover-class="none">‹ 返回</view>
   <view class="eyebrow">设置</view>
   <view class="title">隐私政策</view>
   <view class="body policy">

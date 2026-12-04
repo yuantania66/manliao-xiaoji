@@ -1,5 +1,6 @@
 const { formatDateLabel, createNote: createLocalNote, readNoteDraft, writeNoteDraft, clearNoteDraft, persistNoteDraftImages, removePersistedNoteImage } = require("../../utils/local-data");
 const { getSafeLayout } = require("../../utils/layout");
+const { moods } = require("../../utils/note-mood");
 const { getDataMode, getDataOwner, captureAuthAuthority, isCurrentAuthAuthority, isCurrentAuthFailure } = require("../../utils/auth");
 const { createNote: createRemoteNote } = require("../../api/notes");
 const { uploadNoteImagesWithCleanup, cleanupOrQueueNoteUploads, retryPendingNoteUploadCleanup } = require("../../api/uploads");
@@ -10,18 +11,6 @@ const prompts = [
   { title: "此刻有什么经过你？", lead: "不用写得完整。\n有一点点痕迹，也已经很好。" },
   { title: "给今天留一句话。", lead: "轻轻写下来就好。\n它不需要被解释得很清楚。" },
   { title: "今天的心放在哪里？", lead: "可以是一阵天气，也可以是一件小事。\n慢慢放进这里。" }
-];
-
-const moods = [
-  { name: "晴朗", desc: "轻松", icon: "sunny" },
-  { name: "晴转多云", desc: "有点累", icon: "partly-cloudy" },
-  { name: "多云", desc: "平静", icon: "cloudy" },
-  { name: "阴天", desc: "压抑", icon: "overcast" },
-  { name: "小雨", desc: "委屈", icon: "rain" },
-  { name: "暴雨", desc: "崩溃", icon: "storm" },
-  { name: "雾", desc: "迷茫", icon: "fog" },
-  { name: "彩虹", desc: "释然", icon: "rainbow" },
-  { name: "月夜", desc: "孤独", icon: "moon" }
 ];
 
 const { cardData, cardMethods } = require("../../utils/note-card-presenter");
