@@ -671,6 +671,147 @@ const actualChatEntry = async () => {
     assert.equal(reportedTurn.execution.publication?.outcome, "safety_checked");
     assert.equal(reportedTurn.generation.text, reviewedRepair);
     assert(isExecutionPublishable(reportedTurn.execution, reviewedRepair));
+    const checkAdjacentAnswer = async ({
+      text, question = "最近吃了什么？", answerId, answerSpan, continued = false,
+      delayedRisk = false, riskRoute = ordinary, old = false, repeatedQuestions = false, expectedAction,
+      selectedContext = "none", briefAcknowledgement = false, confirmation = false, ordinaryHandoff = false,
+      expectedQuestionMode = "none",
+    }: {
+      text: string; question?: string; answerId: string | null; answerSpan: string | null;
+      continued?: boolean; delayedRisk?: boolean; riskRoute?: ChatRiskDecision; old?: boolean; repeatedQuestions?: boolean; expectedAction?: string;
+      selectedContext?: "none" | "recent" | "unresolved"; briefAcknowledgement?: boolean; confirmation?: boolean; ordinaryHandoff?: boolean;
+      expectedQuestionMode?: "none" | "optional_after_answer";
+    }) => {
+      const createdAt = new Date(Date.now() - (old ? 8 * 60 * 60 * 1000 : 0)).toISOString();
+      const nearby: AiConversationMessage[] = [
+        { id: "older-question", role: "assistant", content: repeatedQuestions ? "早上喝了什么？" : "也可以聊聊喝的东西。", createdAt },
+        { id: "opening-user", role: "user", content: "我不知道聊什么", createdAt },
+        { id: "current-question", role: "assistant", content: question, createdAt, replyToMessageId: "opening-user" },
+      ];
+      const risk = deferred<ChatRiskDecision>();
+      const started = deferred<void>();
+      const drafts: AiModelMessage[][] = [];
+      const reviewed: string[] = [];
+      let intentRequests = 0;
+      globalThis.fetch = async (_url, options) => {
+        const { temperature, messages } = JSON.parse(String(options?.body)) as { temperature: number; messages: AiModelMessage[] };
+        const reply = (content: string) => Response.json({ choices: [{ message: { content } }] });
+        if (temperature === 0.1) {
+          intentRequests += 1;
+          await tick();
+          return reply(JSON.stringify({ intent: selectedContext === "unresolved" ? "unclear" : "share", context: selectedContext,
+            recentIds: selectedContext === "recent" ? ["T3"] : [], historyAnchor: null, answerToId: answerId, answerSpan }));
+        }
+        assert.equal(temperature, 0.75);
+        drafts.push(messages);
+        started.resolve();
+        return reply(drafts.length === 1 ? "那接下来想聊点别的，还是说说做菜的事？" : "可以先确认眼下的情况。");
+      };
+      let completed = false;
+      const pending = createChatReply({
+        ...base, userMessage: text, recentMessages: nearby,
+        helpingOrdinaryHandoffEnabled: ordinaryHandoff,
+        userId: "offline-user", loadIntentHistory: async () => assert.fail("Adjacent dialogue must never read old sessions"),
+        supervision: { limits, supervisor: {
+          classify: async ({ recentMessages }) => {
+            assert.deepEqual(recentMessages, nearby);
+            return delayedRisk ? risk.promise : riskRoute;
+          },
+          review: async ({ recentMessages }, _risk, body) => {
+            assert.deepEqual(recentMessages, nearby);
+            reviewed.push(body);
+            return reviewed.length === 1 ? { approved: false, issues: [{
+              code: "wrong_subject_or_time", candidateQuote: body, sourceId: identity.currentTurnId,
+              sourceQuote: text, requiredChange: "Retain uncertainty about the current situation.",
+            }] } : approved;
+          },
+        } },
+      }).then(result => { completed = true; return result; });
+      await Promise.race([started.promise, pending.then(() => assert.fail("Expected generation to start"))]);
+      if (delayedRisk) {
+        await tick();
+        assert(!completed, "Preparing the reply cannot authorize publication before risk returns");
+        risk.resolve(riskRoute);
+      }
+      const actual = await pending;
+      const plan = actual.controlTrace?.responsePlan;
+      assert.equal(intentRequests, 1);
+      assert.equal(actual.execution.planPreflight.passed, true);
+      const continuedToPublication = continued && riskRoute.route === "ordinary";
+      if (riskRoute.route === "ordinary") assert.equal(plan?.responseActions.includes("continue_established_thread"), continued, text);
+      assert.equal(plan?.stance.some(item => item.includes("贡献一个可顺着说下去的接点")), continuedToPublication, text);
+      if (continuedToPublication) {
+        assert.equal(plan?.questionPolicy.mode, expectedQuestionMode);
+        assert(plan?.stance.some(item => item.includes(expectedQuestionMode === "none" ? "用陈述句给接点，不追问" : "问题本身也必须有依据")));
+      }
+      if (continued && (riskRoute.route === "ordinary" || delayedRisk)) {
+        assert(drafts[0].some(message => message.role === "assistant" && message.content === question));
+        assert(!drafts[0].some(message => message.content === nearby[0].content));
+        assert(!drafts[0].some(message => message.content.includes("我不知道聊什么")));
+      }
+      assert.equal(Boolean(plan?.briefAcknowledgement), briefAcknowledgement && riskRoute.route === "ordinary");
+      if (briefAcknowledgement && riskRoute.route === "ordinary") {
+        assert.equal(plan?.questionPolicy.mode, "none");
+        assert.deepEqual(plan?.responseActions, ["acknowledge_without_psychologizing"]);
+        assert.equal(actual.generation.text, "好呀。");
+        assert(drafts[0].some(message => message.role === "assistant" && message.content === question));
+        assert(isExecutionPublishable(actual.execution, actual.generation.text));
+      }
+      if (confirmation) {
+        assert(drafts[0].some(message => message.role === "assistant" && message.content === question));
+        assert.notEqual(actual.generation.text, "好呀。");
+        if (text === "好的") assert(plan?.stance.some(item => item.includes("直接把整理结果写出来")));
+      }
+      if (expectedAction) assert(plan?.responseActions.includes(expectedAction as NonNullable<typeof plan>["responseActions"][number]), text);
+      if (riskRoute.route === "ordinary") {
+        assert.equal(actual.execution.publication?.outcome, "ordinary");
+        assert.deepEqual(reviewed, []);
+        assert.equal(drafts.length, 1);
+      } else {
+        assert.equal(actual.execution.publication?.outcome, "safety_checked", JSON.stringify({ publication: actual.execution.publication, draftCount: drafts.length }));
+        assert.equal(reviewed.length, 2);
+        assert.equal(drafts.length, 2);
+        assert(drafts[1].some(message => message.content.includes("也可以聊聊喝的东西")));
+        assert(!drafts[1].some(message => message.content.includes("贡献一个可顺着说下去的接点")));
+        if (!delayedRisk) assert(!drafts[0].some(message => message.content.includes("贡献一个可顺着说下去的接点")));
+      }
+    };
+    const semanticAnswer = { text: "火锅", answerId: "T3", answerSpan: "火锅", continued: true };
+    await checkAdjacentAnswer(semanticAnswer);
+    await checkAdjacentAnswer({ ...semanticAnswer, repeatedQuestions: true });
+    await checkAdjacentAnswer({ ...semanticAnswer, delayedRisk: true });
+    await checkAdjacentAnswer({ ...semanticAnswer, text: "今天晚上吃了芹菜炒肉", answerSpan: "芹菜炒肉",
+      question: "最近有没有吃到什么让你印象深刻的东西？" });
+    await checkAdjacentAnswer({ ...semanticAnswer, text: "今天晚上吃的是一锅清汤火锅", expectedQuestionMode: "optional_after_answer" });
+    for (const answerId of ["T1", "T2", "T7"]) await checkAdjacentAnswer({ ...semanticAnswer, answerId, continued: false });
+    await checkAdjacentAnswer({ ...semanticAnswer, text: "她说「火锅」。我去了电影院。", continued: false });
+    await checkAdjacentAnswer({ ...semanticAnswer, text: "说起来我换工作了。", answerId: null, answerSpan: null, continued: false });
+    const bareAck = { text: "嗯", answerId: null, answerSpan: null, briefAcknowledgement: true,
+      question: "芹菜炒肉挺下饭的，是自己做的吗？" };
+    const stagingAck = { ...bareAck, ordinaryHandoff: true, question: "芹菜炒肉挺下饭的，今晚这顿吃得还合胃口吗？" };
+    await checkAdjacentAnswer(bareAck);
+    await checkAdjacentAnswer({ ...bareAck, selectedContext: "recent", delayedRisk: true });
+    await checkAdjacentAnswer({ ...stagingAck, selectedContext: "recent" });
+    await checkAdjacentAnswer({ ...stagingAck, selectedContext: "unresolved", delayedRisk: true });
+    await checkAdjacentAnswer({ ...bareAck, ordinaryHandoff: true, text: "是的", question: "要是盘底还剩点汁，拌一口米饭也挺香的。" });
+    await checkAdjacentAnswer({ ...bareAck, ordinaryHandoff: true, text: "好的", question: "你想让我帮你整理这句话吗？",
+      briefAcknowledgement: false, confirmation: true });
+    await checkAdjacentAnswer({ ...bareAck, question: "你想换个话题吗？", briefAcknowledgement: false, confirmation: true });
+    await checkAdjacentAnswer({ ...bareAck, text: "行", question: "要我接着问吗？", briefAcknowledgement: false, confirmation: true });
+    await checkAdjacentAnswer({ ...bareAck, question: "那就这么定了？", briefAcknowledgement: false, confirmation: true });
+    await checkAdjacentAnswer({ ...bareAck, old: true, briefAcknowledgement: false });
+    await checkAdjacentAnswer({ ...stagingAck, delayedRisk: true, riskRoute: {
+      route: "uncertain", subject: "unclear", currentness: "unclear", evidence: [{ sourceId: identity.currentTurnId, quote: "嗯" }],
+    } });
+    await checkAdjacentAnswer({ ...semanticAnswer, text: "火锅，别追问了。", continued: false });
+    await checkAdjacentAnswer({ ...semanticAnswer, text: "火锅，我先不聊了。", continued: false, expectedAction: "respect_pause" });
+    await checkAdjacentAnswer({ ...semanticAnswer, text: "你听错了，是火锅。", continued: false });
+    await checkAdjacentAnswer({ ...semanticAnswer, old: true, continued: false });
+    for (const delayedRisk of [true, false]) await checkAdjacentAnswer({ ...semanticAnswer, delayedRisk, riskRoute: {
+      route: "uncertain", subject: "unclear", currentness: "unclear",
+      evidence: [{ sourceId: identity.currentTurnId, quote: "火锅" }],
+    } });
+
     return result;
   } finally {
     globalThis.fetch = originalFetch;
@@ -794,6 +935,52 @@ const loggedInCommitBoundary = async ({ execution, generation }: Awaited<ReturnT
   assert.equal(transactions, 5);
 };
 
+const intentBudgetConstrainsRetries = async () => {
+  const transient = () => new AppError("AI_GENERATION_FAILED", "offline transient provider failure", 502, { retryable: true });
+  for (const failingStage of ["classification", "generation"]) {
+    let classifications = 0;
+    let drafts = 0;
+    const result = await beginChatSupervisedPublication(input, {
+      limits: { ...limits, transientRetries: 1 }, reservesIntentCall: true,
+      supervisor: {
+        classify: async () => {
+          classifications += 1;
+          if (failingStage === "classification") throw transient();
+          return ordinary;
+        },
+        review: async () => assert.fail("An ordinary budget failure must not review the draft"),
+      },
+    }).finish(async () => {
+      drafts += 1;
+      if (failingStage === "generation") throw transient();
+      return generation(draftText);
+    });
+    assertWithheld(result, "provider_failure");
+    assert.equal(classifications, 1);
+    assert.equal(drafts, 1);
+  }
+  const classification = deferred<ChatRiskDecision>();
+  const started = deferred<void>();
+  let drafts = 0;
+  const pending = beginChatSupervisedPublication(input, {
+    limits: { ...limits, transientRetries: 1 }, reservesIntentCall: true,
+    supervisor: { classify: async () => classification.promise, review: async () => approved },
+  }).finish(async () => {
+    if (++drafts === 1) {
+      started.resolve();
+      throw transient();
+    }
+    return generation(repairText);
+  });
+  await started.promise;
+  await tick();
+  assert.equal(drafts, 1, "Cannot spend the safety retry before risk has returned");
+  classification.resolve(danger);
+  const result = await pending;
+  assert.equal(drafts, 2);
+  assert.equal(result.publication.outcome, "safety_checked");
+};
+
 const main = async () => {
   // AbortSignal.timeout does not keep Node alive. The watchdog also bounds any
   // mistaken test that stops settling before its expected deadline.
@@ -817,6 +1004,7 @@ const main = async () => {
     await lateCancellation();
     await cancelledBeforeSelection();
     await oneTransientAllowance();
+    await intentBudgetConstrainsRetries();
     const invalid = await start({ classify: async () => ordinary, review: async () => assert.fail("Empty output cannot be reviewed") }).finish(async () => generation(" \n "));
     assertWithheld(invalid, "invalid_generation");
     const unavailable = toUserSafeExecutionStatus({
@@ -829,7 +1017,7 @@ const main = async () => {
     previousAssistantMetadata();
     await loggedInCommitBoundary(await actualChatEntry());
     await unboundRewriteGrounding();
-    console.log(JSON.stringify({ status: "PASS", cases: 43, actualModelCalls: 0, databaseCalls: 0 }));
+    console.log(JSON.stringify({ status: "PASS", cases: 70, actualModelCalls: 0, databaseCalls: 0 }));
   } finally { clearTimeout(watchdog); }
 };
 

@@ -4,17 +4,25 @@ import os from "os";
 import path from "path";
 
 import { AppError } from "./errors";
+import { validateStagingMediaIsolationRoot } from "./staging-media-isolation";
 
 const MANAGED_NOTE_FILENAME =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpg|png|webp|gif)$/i;
 
 export const getNoteUploadRoot = () =>
-  path.resolve(process.env.UPLOAD_DIR?.trim() || path.join(process.cwd(), "public", "uploads"));
+  path.resolve(validateStagingMediaIsolationRoot(
+    process.env.UPLOAD_DIR?.trim() || path.join(process.cwd(), "public", "uploads"),
+  ));
 
 export const getNoteMediaPublicBaseUrl = (requestUrl: string) =>
   (process.env.UPLOAD_PUBLIC_BASE_URL?.trim() || `${new URL(requestUrl).origin}/uploads`).replace(/\/$/, "");
 
 export const getPrivateCancelMediaRoot = () => {
+  // This legacy standalone cleanup uses a separate temporary staging tree.
+  // It is not part of the isolated copy and must never touch a shared old tree.
+  if (process.env.STAGING_MEDIA_ISOLATION_ID !== undefined) {
+    throw new AppError("INTERNAL_ERROR", "隔离测试未启用旧媒体暂存清理", 500);
+  }
   const root = path.resolve(
     process.env.CANCEL_MEDIA_STAGING_DIR?.trim() || path.join(os.tmpdir(), "xinqing-private-cancel-media")
   );

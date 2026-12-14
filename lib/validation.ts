@@ -1,5 +1,18 @@
 import { AppError } from "./errors";
 
+export const readJsonObject = async (request: Request): Promise<Record<string, unknown>> => {
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    throw new AppError("VALIDATION_ERROR", "请求体必须是 JSON", 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new AppError("VALIDATION_ERROR", "请求体必须是 JSON 对象", 400);
+  }
+  return body as Record<string, unknown>;
+};
+
 export const isValidPhone = (value: string) => /^1\d{10}$/.test(value);
 
 export const isValidDateOnly = (value: string) => {

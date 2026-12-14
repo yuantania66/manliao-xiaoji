@@ -17,7 +17,7 @@ import { isProactiveGreetingPromptVersion } from "@/lib/proactive-greeting";
 import { projectAffectEvidenceTerms } from "../state";
 import { parseCommittedAssistantMoveEnvelope } from "../interactionMoveEnvelope";
 import { planInteractionMoveHandoff } from "./interactionMoveHandoffPlanner";
-import { selectOrdinaryHandoffAction } from "./ordinaryHandoff";
+import { isLowEnergyShortConfirmation, previousAssistantAsked, selectOrdinaryHandoffAction } from "./ordinaryHandoff";
 import {
   buildCanonicalOrdinaryPostureProvenance,
   buildCanonicalResponsePlanPreflightProvenance,
@@ -469,6 +469,9 @@ export const createResponsePlan = ({
   replyRecall,
   clinicalAdviceProvider,
   recoveryDirective = null,
+  invitationTurnId,
+  acknowledgementTurnId,
+  confirmedTextTaskTurnId,
 }: {
   context: ConversationControlContext;
   interpretation: TurnInterpretation;
@@ -477,6 +480,9 @@ export const createResponsePlan = ({
   replyRecall?: ReplyRecallEvidence | null;
   clinicalAdviceProvider: ClinicalAdviceProvider;
   recoveryDirective?: ResponsePlanRecoveryDirective | null;
+  invitationTurnId?: string;
+  acknowledgementTurnId?: string;
+  confirmedTextTaskTurnId?: string;
 }): ResponsePlan => {
   const questionsDeclined = context.responsePreferences?.questionBoundary?.permission === "forbid";
   const lastAssistantTurn = [...context.adjacentTurns]
@@ -511,11 +517,16 @@ export const createResponsePlan = ({
         .slice(-4)
         .map((turn) => turn.content)
     : [];
+  const followsInvitedTopic = invitationTurnId !== undefined && !context.safety.triggered && !questionsDeclined &&
+    !hasAnyV1HandoffInput && !legacyRespondsToProactiveGreeting &&
+    context.adjacentTurns.at(-1)?.id === invitationTurnId && lastAssistantTurn?.id === invitationTurnId &&
+    dialogueState.currentActivity.primary === "developing_thread" &&
+    dialogueState.currentActivity.concurrent.length === 0;
   const ordinaryHandoffAction = selectOrdinaryHandoffAction({
     context,
     state: dialogueState,
     boundary: ordinaryHandoffBoundary,
-  });
+  }) ?? (followsInvitedTopic ? "continue_established_thread" : null);
   let actions = actionsForState({
     state: dialogueState,
     respondsToProactiveGreeting: legacyRespondsToProactiveGreeting,
@@ -688,12 +699,17 @@ export const createResponsePlan = ({
       action === "acknowledge_without_psychologizing" || action === "offer_emotional_support" ||
       action === "respond_to_proactive_greeting"
     ) && !interpretation.interaction.evidence.some((item) => item.includes("assistant turns contain repeated questions"));
-  const questionMode = questionsDeclined || offerExpressionEntry
+  const optionalInvitedTopicQuestion = followsInvitedTopic && actions.includes("continue_established_thread") &&
+    !allowIdle && !dialogueState.openObligations.length &&
+    !context.interaction.evidence.some(item => item.includes("assistant turns contain repeated questions"));
+  const plannedQuestionMode = questionsDeclined || offerExpressionEntry
     ? "none"
     : interactionMoveHandoffPlan
     ? interactionMoveHandoffPlan.questionPolicy === "none"
       ? "none"
       : "optional_after_answer"
+    : optionalInvitedTopicQuestion
+    ? "optional_after_answer"
     : hasActivity(dialogueState, "pausing") ||
     allowIdle ||
     simpleDirectAnswer ||
@@ -710,6 +726,15 @@ export const createResponsePlan = ({
         : takesTopicInitiative
           ? "one_low_pressure_question"
           : "optional_after_answer";
+  const keepShortReplyQuestionFree = isLowEnergyShortConfirmation(context.currentUserMessage) ||
+    (context.currentUserMessage.trim().length <= 12 && previousAssistantAsked(context, dialogueState));
+  const questionMode = keepShortReplyQuestionFree ? "none" : plannedQuestionMode;
+  const shortAcknowledgement = acknowledgementTurnId !== undefined && lastAssistantTurn?.id === acknowledgementTurnId &&
+    questionMode === "none" && actions.length === 1 && actions[0] === "acknowledge_without_psychologizing" &&
+    !context.safety.triggered && !context.activeAnswerFrame.compatible && !hasAnyV1HandoffInput &&
+    !dialogueState.openObligations.length && !offerExpressionEntry;
+  const confirmedTextTask = confirmedTextTaskTurnId !== undefined && lastAssistantTurn?.id === confirmedTextTaskTurnId &&
+    !context.safety.triggered && !hasAnyV1HandoffInput && !interpretation.interaction.stopIntent;
   const ordinaryPosture = acceptedOrdinaryPosture({
     context,
     interpretation,
@@ -733,7 +758,9 @@ export const createResponsePlan = ({
         ? positiveFunctionContract?.action === "establish_assistant_identity"
           ? positiveFunctionContract.evidence
           : ["missing_identity_positive_function_contract"]
-        : actionEvidence(action, dialogueState, context, ordinaryHandoffBoundary),
+        : followsInvitedTopic && action === "continue_established_thread"
+          ? [`currentUserMessage=${context.currentUserMessage}`, `adjacentInvitationTurn=${invitationTurnId}`]
+          : actionEvidence(action, dialogueState, context, ordinaryHandoffBoundary),
     })),
     ...requiredDisclosure.map((disclosure) => ({
       planElement: `requiredDisclosure:${disclosure}`,
@@ -801,9 +828,12 @@ export const createResponsePlan = ({
     positiveFunctionContract,
     interactionMoveHandoffPlan,
     ordinaryPosture,
+    ...(shortAcknowledgement ? { briefAcknowledgement: true as const } : {}),
     questionPolicy: {
       mode: questionMode,
-      reason: questionsDeclined
+      reason: keepShortReplyQuestionFree && plannedQuestionMode !== "none"
+        ? "A short acknowledgement or a brief reply after an assistant question does not need another question."
+        : questionsDeclined
         ? "The user explicitly declined questions."
         : offerExpressionEntry
           ? "Support the user's stated wish to continue in statement form."
@@ -813,6 +843,8 @@ export const createResponsePlan = ({
           ? interactionMoveHandoffPlan.requiredFunction === "complete_reciprocal_contact"
             ? "After reciprocal contact is completed, one low-pressure invitation may let the user choose what to discuss."
             : "A question is optional only after the handoff function is completed and independently supported by the ordinary plan."
+      : optionalInvitedTopicQuestion
+        ? "After acknowledging the concrete answer, one easy, related question is optional."
       : hasActivity(dialogueState, "pausing")
         ? "Interaction State is paused."
         : handoffInvitesCalibration
@@ -854,6 +886,18 @@ export const createResponsePlan = ({
       "Realize only propositions and actions present in this ResponsePlan.",
       "Do not promote hypotheses into common ground.",
       "Do not restate propositions rejected by the user.",
+      ...(followsInvitedTopic && actions.includes("continue_established_thread") ? [
+        "接住用户给出的具体细节，贡献一个可顺着说下去的接点。只以用户明确给出的内容为事实。单纯复述、夸一句、品评或收尾都不够。把接点落到与该细节有关的一件具体小事上。",
+        ...(questionMode === "optional_after_answer"
+          ? ["可以接着问一个和原话直接相关、很容易回答的小问题，允许不答。例如问已提到的食物口感。问题本身也必须有依据，别假定是谁做的、在哪里吃的，或用户一直有什么习惯和偏好。"]
+          : ["用陈述句给接点，不追问。"]),
+      ] : []),
+      ...(confirmedTextTask ? [
+        "用户明确同意了上一句提出的文字整理。直接把整理结果写出来，沿用用户原话中的事实。若整理的是小记，只给可供复制的文案。不要声称已替用户保存，也别只承诺稍后整理。",
+      ] : []),
+      ...(shortAcknowledgement ? [
+        "这句是简短附和，用一句简短确认把下一句留给用户。不要替用户猜答案、增加话题或提问。",
+      ] : []),
       ...(offerExpressionEntry ? [
         "Offer one optional, statement-form expression entry after acknowledging what the User shared. Stay in their current material and serve the selected support function. Make room to express only a small, unfinished part and leave the choice with the User, without asking or requiring a reply.",
       ] : []),

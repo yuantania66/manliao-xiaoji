@@ -144,7 +144,7 @@ async function main() {
       assert.equal(failed.systemStatus.retryable, false);
       assert.match(failed.systemMessage.content, /对不起/u);
       assert.equal(intentCalls, 1);
-      assert.equal(draftCalls, 2, "Terminal support follows the server's failed draft retry");
+      assert.equal(draftCalls, 1, "An ordinary draft failure must not dispatch a fourth model request");
       const lookup = () => GET(new NextRequest(
         `http://localhost/api/chat/sessions/${session.id}/messages?historyOnly=1&turnId=${terminalTurn.turnId}`,
         { headers: { authorization: `Bearer ${token}` } },
@@ -162,7 +162,7 @@ async function main() {
       assert.equal(retry.status, 200);
       assert.equal((await retry.json()).data.systemMessage.id, failed.systemMessage.id);
       assert.equal(intentCalls, 1);
-      assert.equal(draftCalls, 2, "Reading or repeating a terminal turn must not request another draft");
+      assert.equal(draftCalls, 1, "Reading or repeating a terminal turn must not request another draft");
       assert.equal(await prisma.chatReplyEvaluationJob.count({ where: { assistantMessageId: failed.systemMessage.id } }), 0);
       await assert.rejects(() => terminalTurn.commit(), /terminal support/u);
       const { p5Prisma, requestP5Deletion } = await import("../services/governance/p5DeletionCascadeAuthority");
@@ -247,6 +247,9 @@ async function main() {
         assert.deepEqual(startChatSupervision()?.options.limits, expectedLimits);
         Object.defineProperty(performance, "now", { configurable: true, value: () => realNow() + elapsedOffset });
         const calls: string[] = [];
+        let holdDraft: Promise<void> | undefined;
+        let noteDraftStarted: (() => void) | undefined;
+        let failDraft = false;
         globalThis.fetch = async (url, init) => {
           assert.equal(String(url), `${endpoint}/chat/completions`);
           const { temperature, messages } = JSON.parse(String(init?.body));
@@ -275,15 +278,18 @@ async function main() {
           if (temperature === 0.2) { calls.push("experience"); return reply("{}"); }
           assert.equal(temperature, 0.75);
           calls.push("generation");
+          noteDraftStarted?.();
+          if (holdDraft) await holdDraft;
+          if (failDraft) return Response.json({ error: "offline provider unavailable" }, { status: 503 });
           return reply("小慢在听，你今天想从哪说起？");
         };
-        const send = async (turnId: string, expectedStatus: number) => {
+        const send = async (turnId: string, expectedStatus: number, explicitRetry = false) => {
           const tasks: unknown[] = [];
           const store = { afterContext: { after: (task: unknown) => tasks.push(task) } } as unknown as WorkStore;
           const response = await workAsyncStorage.run(store, () => POST(new NextRequest(
             `http://localhost/api/chat/sessions/${session.id}/messages`, {
               method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-              body: JSON.stringify({ turnId, content: "你好。" }),
+              body: JSON.stringify(explicitRetry ? { retryTurnId: turnId } : { turnId, content: "你好。" }),
             },
           ), { params: Promise.resolve({ sessionId: session.id }) }));
           const payload = await response.json();
@@ -294,6 +300,68 @@ async function main() {
         assert.equal(timely.status, "committed");
         assert.equal(timely.assistantMessage.content, "小慢在听，你今天想从哪说起？");
         assert.deepEqual(calls.slice().sort(), ["classification", "generation", "intent"]);
+
+        calls.length = 0;
+        const sharedTurn = `concurrent-budget-${randomUUID()}`;
+        let releaseDraft!: () => void;
+        holdDraft = new Promise(resolve => { releaseDraft = resolve; });
+        const started = new Promise<void>(resolve => { noteDraftStarted = resolve; });
+        const originalSend = send(sharedTurn, 201);
+        await Promise.race([started, originalSend.then(() => assert.fail("Expected an in-flight draft"))]);
+        const lookupTurn = async (turnId: string) => (await (await GET(new NextRequest(
+          `http://localhost/api/chat/sessions/${session.id}/messages?historyOnly=1&turnId=${turnId}`,
+          { headers: { authorization: `Bearer ${token}` } },
+        ), { params: Promise.resolve({ sessionId: session.id }) })).json()).data;
+        try {
+          const duplicates = await Promise.all([send(sharedTurn, 202), send(sharedTurn, 202, true), lookupTurn(sharedTurn)]);
+          assert.deepEqual(duplicates.map((item, index) => index === 2 ? item.turnResult.status : item.status),
+            ["unresolved", "unresolved", "unresolved"]);
+          assert.deepEqual(calls.toSorted(), ["classification", "generation", "intent"]);
+        } finally {
+          holdDraft = undefined;
+          noteDraftStarted = undefined;
+          releaseDraft();
+        }
+        const committedOnce = await originalSend;
+        assert.equal((await send(sharedTurn, 200)).assistantMessage.id, committedOnce.assistantMessage.id);
+        assert.equal(await prisma.chatMessage.count({ where: { replyToMessageId: sharedTurn } }), 1);
+        assert.deepEqual(calls.toSorted(), ["classification", "generation", "intent"]);
+
+        calls.length = 0;
+        const failureTurn = `terminal-budget-${randomUUID()}`;
+        failDraft = true;
+        const failedOnce = await send(failureTurn, 200);
+        failDraft = false;
+        assert.equal(failedOnce.status, "failed");
+        assert.deepEqual(calls.toSorted(), ["classification", "generation", "intent"]);
+        assert.equal((await send(failureTurn, 200, true)).systemStatus.message, failedOnce.systemStatus.message);
+        const failedLookup = await lookupTurn(failureTurn);
+        assert.equal(failedLookup.turnResult.status, "failed");
+        assert.equal(failedLookup.turnResult.systemMessage.supportFromAssistant, true);
+        assert.equal(failedLookup.turnResult.systemMessage.id, failedOnce.systemMessage.id);
+        assert.deepEqual(calls.toSorted(), ["classification", "generation", "intent"]);
+
+        calls.length = 0;
+        const interruptedTurn = `interrupted-budget-${randomUUID()}`;
+        await prisma.chatMessage.create({ data: {
+          id: interruptedTurn, sessionId: session.id, userId, role: "USER", content: "你好。", status: "SAVED",
+        } });
+        assert.equal((await send(interruptedTurn, 202, true)).status, "unresolved");
+        assert.deepEqual(calls, []);
+        await prisma.aiGeneration.create({ data: {
+          userId, sessionId: session.id, turnId: interruptedTurn, sourceType: "CHAT", sourceId: interruptedTurn,
+          model: "offline-synthetic", promptVersion: "test", inputText: "你好。", outputText: "被扣留的模拟正文",
+          status: "FAILED", executionTrace: { publication: { outcome: "withheld" } },
+        } });
+        const replayedFailure = await send(interruptedTurn, 200, true);
+        assert.equal(replayedFailure.systemStatus.message, "这次回复没有完成。");
+        assert.equal(replayedFailure.systemMessage, null);
+        const genericLookup = await lookupTurn(interruptedTurn);
+        assert.equal(genericLookup.turnResult.status, "failed");
+        assert.equal(genericLookup.turnResult.systemMessage.supportFromAssistant, false);
+        assert(!genericLookup.items.some((item: { id: string }) => item.id === genericLookup.turnResult.systemMessage.id));
+        assert(!JSON.stringify(genericLookup).includes("被扣留的模拟正文"));
+        assert.deepEqual(calls, []);
 
         calls.length = 0;
         expireDuringIntent = true;

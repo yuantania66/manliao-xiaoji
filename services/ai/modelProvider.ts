@@ -1,12 +1,18 @@
 import { AppError } from "@/lib/errors";
 
+import { observeCachedTokens, observeModelCall, observeProvider, observeResponsePart } from "./chatStageTiming";
 import { createEgressProjection, type EgressResponseKind } from "./egressProjection";
 import {
+  isStagingWelcomeResponseModel,
   settleStagingModelCall,
+  settleStagingWelcomeModelCall,
   stagingModelBudgetEnabled,
   STAGING_OUTPUT_TOKEN_LIMIT,
   STAGING_VERIFIED_PRICE,
+  STAGING_WELCOME_MODEL,
+  STAGING_WELCOME_OUTPUT_LIMIT,
   withStagingModelCall,
+  withStagingWelcomeModelCall,
 } from "./stagingModelBudget";
 import { AiModelMessage, AiProviderReasoningMeta, AiProviderResponse } from "./types";
 
@@ -158,6 +164,20 @@ const mockResponse = ({
   };
 };
 
+// Equivalent to response.json().catch(() => null), with separate content-free clocks.
+const readProviderJson = async (response: Response, requestStarted: number): Promise<unknown> => {
+  observeResponsePart("headersMs", performance.now() - requestStarted);
+  const bodyStarted = performance.now();
+  let body: string;
+  try { body = await response.text(); }
+  catch { return null; }
+  observeResponsePart("bodyReadMs", performance.now() - bodyStarted);
+  const parseStarted = performance.now();
+  try { return JSON.parse(body) as unknown; }
+  catch { return null; }
+  finally { observeResponsePart("jsonParseMs", performance.now() - parseStarted); }
+};
+
 const callOpenAiResponses = async ({
   apiKey,
   messages,
@@ -171,6 +191,7 @@ const callOpenAiResponses = async ({
   temperature: number;
   signal: AbortSignal;
 }) => {
+  const requestStarted = performance.now();
   const response = await fetch("https://api.openai.com/v1/responses", {
     method: "POST",
     signal,
@@ -188,7 +209,7 @@ const callOpenAiResponses = async ({
     }),
   });
 
-  const data = (await response.json().catch(() => null)) as unknown;
+  const data = await readProviderJson(response, requestStarted);
   const text = response.ok ? extractOutputText(data) : "";
   const usage =
     typeof data === "object" && data !== null
@@ -225,6 +246,7 @@ const callChatCompletions = async ({
   temperature: number;
   signal: AbortSignal;
 }) => {
+  const requestStarted = performance.now();
   const response = await fetch(`${trimTrailingSlash(baseUrl)}/chat/completions`, {
     method: "POST",
     ...(blockRedirects ? { redirect: "error" as const } : {}),
@@ -241,13 +263,17 @@ const callChatCompletions = async ({
     }),
   });
 
-  const data = (await response.json().catch(() => null)) as unknown;
+  const data = await readProviderJson(response, requestStarted);
   const text = response.ok ? extractChatCompletionText(data) : "";
   const providerReasoning = response.ok ? extractChatCompletionReasoningMeta(data) : undefined;
   const usage =
     typeof data === "object" && data !== null
       ? ((data as Record<string, unknown>).usage as Record<string, unknown> | undefined)
       : undefined;
+
+  const details = usage?.prompt_tokens_details;
+  observeCachedTokens(typeof details === "object" && details !== null
+    ? (details as Record<string, unknown>).cached_tokens : undefined, usage?.prompt_tokens);
 
   return {
     ok: response.ok,
@@ -260,7 +286,7 @@ const callChatCompletions = async ({
   };
 };
 
-export const callModel = async ({
+const callModelImpl = async ({
   messages,
   model,
   temperature = 0.7,
@@ -276,7 +302,7 @@ export const callModel = async ({
   egressResponseKind?: EgressResponseKind;
   maxCompletionTokens?: number;
   signal?: AbortSignal;
-}): Promise<AiProviderResponse & { egressDiagnosticText?: string }> => {
+}, welcome = false): Promise<AiProviderResponse & { egressDiagnosticText?: string }> => {
   if (externalSignal?.aborted) throw new ModelCallCancelledError();
   const provider = getAiProvider();
   const budgetEnabled = stagingModelBudgetEnabled();
@@ -284,6 +310,9 @@ export const callModel = async ({
     !message || typeof message.content !== "string" ||
     !["system", "developer", "user", "assistant"].includes(message.role)))) {
     throw new AppError("AI_GENERATION_FAILED", "测试模型费用保护不支持此输入类型。", 403);
+  }
+  if (welcome && !budgetEnabled) {
+    throw new AppError("AI_GENERATION_FAILED", "测试开场模型仅在已启用的独立测试环境可用。", 403);
   }
   if (provider === "mock" && !budgetEnabled) return mockResponse({ messages, model });
 
@@ -319,11 +348,7 @@ export const callModel = async ({
   const outboundMessages = projection.messages;
 
   const execute = async (budgetReservationId?: string): Promise<AiProviderResponse> => {
-    if (externalSignal?.aborted) {
-      // A cancellation here precedes transport, so this reservation has zero cost.
-      if (budgetReservationId) await settleStagingModelCall(budgetReservationId, 0, 0, 0);
-      throw new ModelCallCancelledError();
-    }
+    if (externalSignal?.aborted) throw new ModelCallCancelledError();
     const startedAt = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), getTimeoutMs());
@@ -337,9 +362,9 @@ export const callModel = async ({
     if (externalSignal?.aborted) cancelFromCaller();
 
     try {
-      const result =
+      const result = await observeProvider(() =>
         provider === "deepseek"
-          ? await callChatCompletions({
+          ? callChatCompletions({
               apiKey,
               baseUrl: process.env.DEEPSEEK_BASE_URL?.trim() || "https://api.deepseek.com",
               messages: outboundMessages,
@@ -348,7 +373,7 @@ export const callModel = async ({
               signal: controller.signal,
             })
           : provider === "qwen"
-            ? await callChatCompletions({
+            ? callChatCompletions({
                 apiKey,
                 baseUrl: qwenBaseUrl,
                 blockRedirects: budgetEnabled,
@@ -367,7 +392,7 @@ export const callModel = async ({
                 signal: controller.signal,
               })
           : provider === "zhipu"
-            ? await callChatCompletions({
+            ? callChatCompletions({
                 apiKey,
                 baseUrl: process.env.ZHIPU_BASE_URL?.trim() || "https://open.bigmodel.cn/api/paas/v4",
                 messages: outboundMessages,
@@ -375,13 +400,13 @@ export const callModel = async ({
                 temperature,
                 signal: controller.signal,
               })
-            : await callOpenAiResponses({
+            : callOpenAiResponses({
                 apiKey,
                 messages: outboundMessages,
                 model,
                 temperature,
                 signal: controller.signal,
-              });
+              }));
 
       if (externallyCancelled && !budgetReservationId) throw new ModelCallCancelledError();
       if (!result.ok) {
@@ -393,10 +418,13 @@ export const callModel = async ({
 
       if (budgetReservationId) {
         const raw = result.data as { model?: unknown; usage?: { total_tokens?: unknown } } | null;
-        if (!raw || typeof raw.model !== "string" || !STAGING_VERIFIED_PRICE.models.includes(raw.model)) {
+        const modelVerified = welcome ? isStagingWelcomeResponseModel(raw?.model) :
+          typeof raw?.model === "string" && STAGING_VERIFIED_PRICE.models.includes(raw.model);
+        if (!modelVerified) {
           throw new AppError("AI_GENERATION_FAILED", "模型计费身份未确认，测试预留保持占用。", 403);
         }
-        await settleStagingModelCall(budgetReservationId, result.tokenInput, result.tokenOutput, raw.usage?.total_tokens);
+        const settle = welcome ? settleStagingWelcomeModelCall : settleStagingModelCall;
+        await settle(budgetReservationId, result.tokenInput, result.tokenOutput, raw?.usage?.total_tokens);
       }
       if (externallyCancelled) throw new ModelCallCancelledError();
       const text = projection.responseText(result.text);
@@ -431,10 +459,24 @@ export const callModel = async ({
   };
 
   if (!budgetEnabled) return execute();
+  const stagingTarget = { provider, model, baseUrl: qwenBaseUrl };
+  if (welcome) return withStagingWelcomeModelCall(stagingTarget, execute);
   try {
-    return await withStagingModelCall({ provider, model, baseUrl: qwenBaseUrl }, execute, externalSignal);
+    return await withStagingModelCall(stagingTarget, execute, externalSignal);
   } catch (error) {
     if (externalSignal?.aborted) throw new ModelCallCancelledError();
     throw error;
   }
 };
+
+export const callModel = (input: Parameters<typeof callModelImpl>[0]) =>
+  observeModelCall(() => callModelImpl(input));
+
+
+export const callStagingWelcomeModel = (messages: AiModelMessage[]) =>
+  observeModelCall(() => callModelImpl({
+    messages,
+    model: STAGING_WELCOME_MODEL,
+    temperature: 0.65,
+    maxCompletionTokens: STAGING_WELCOME_OUTPUT_LIMIT,
+  }, true));

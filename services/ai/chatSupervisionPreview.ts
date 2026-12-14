@@ -1,5 +1,8 @@
+import { STAGING_MEDIA_ISOLATION_ID } from "@/lib/staging-media-isolation";
+import { assertStagingOwnerConfiguration, stagingOwnerAccessEnabled } from "@/lib/staging-owner-access";
 import { createChatSupervisor } from "./chatSupervision";
 import type { ChatSupervisionLimits } from "./chatSupervisedPublication";
+import { STAGING_BUDGET_MODE } from "./stagingModelBudget";
 
 const limits = {
   totalMs: 18_000,
@@ -16,6 +19,25 @@ export const chatSupervisionWaitMs = () => {
     ? appProduction && nodeProduction && process.env.CHAT_SUPERVISION_ENABLED === "true"
     : process.env.CHAT_SUPERVISION_PREVIEW === "true";
   return enabled ? 22_000 : undefined;
+};
+
+// Only the existing owner-only trial uses this shared model queue for live replies.
+export const stagingChatReplyPriorityEnabled = () => {
+  if (
+    process.env.APP_ENV !== "production" ||
+    process.env.NODE_ENV !== "production" ||
+    process.env.STAGING_MEDIA_ISOLATION_ID !== STAGING_MEDIA_ISOLATION_ID ||
+    process.env.STAGING_MODEL_BUDGET_MODE !== STAGING_BUDGET_MODE ||
+    process.env.STAGING_MODEL_BUDGET_TRIAL_ENABLED !== "1" ||
+    !stagingOwnerAccessEnabled() ||
+    !chatSupervisionWaitMs()
+  ) return false;
+  try {
+    assertStagingOwnerConfiguration();
+    return true;
+  } catch {
+    return false;
+  }
 };
 
 export const startChatSupervision = () => {

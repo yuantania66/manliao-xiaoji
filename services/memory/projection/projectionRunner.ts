@@ -5,6 +5,7 @@ import {
 } from "@prisma/client";
 
 import { prisma } from "@/lib/prisma";
+import { isCurrentNoteMemory, lockNoteMemorySource } from "../noteMemoryVisibility";
 
 import { buildProjectionContext } from "./projectionContext";
 import {
@@ -83,6 +84,18 @@ export const runProjection = async ({
         projection,
         logger,
       });
+
+      if (context.evidence.rawMemoryId) {
+        const raw = await tx.rawMemory.findUnique({ where: { id: context.evidence.rawMemoryId } });
+        if (raw) await lockNoteMemorySource(tx, raw);
+        const evidence = await tx.evidence.findUnique({ where: { id: evidenceId } });
+        if (!raw || raw.userId !== context.evidence.userId || !evidence || evidence.status !== "ACTIVE" ||
+            !(await isCurrentNoteMemory(tx, raw))) {
+          return createSkippedProjectionResult({ projectionName: projection.projectionName, reason: "source_not_current" });
+        }
+      } else if (context.evidence.sourceKind === "RAW_MEMORY") {
+        return createSkippedProjectionResult({ projectionName: projection.projectionName, reason: "source_not_current" });
+      }
 
       if (!projection.supportedEvidenceTypes().includes(context.evidence.evidenceType)) {
         return createSkippedProjectionResult({

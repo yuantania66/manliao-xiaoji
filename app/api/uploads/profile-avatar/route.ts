@@ -80,15 +80,19 @@ export async function DELETE(request: NextRequest) {
       throw new AppError("VALIDATION_ERROR", "头像上传无效", 400);
     }
     const taskId = await prisma.$transaction(async (tx) => {
-      const upload = await tx.noteUpload.findFirst({
-        where: {
-          id: body.uploadId as string,
-          userId: user.id,
-          purpose: "PROFILE_AVATAR",
-          boundAt: null,
-          noteId: null,
-        },
-      });
+      // Profile saves and account cancellation take this same lock first.
+      const users = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "User" WHERE "id" = ${user.id} FOR UPDATE
+      `;
+      if (users.length !== 1) throw new AppError("UNAUTHORIZED", "请先登录", 401);
+      const where = {
+        id: body.uploadId as string,
+        userId: user.id,
+        purpose: "PROFILE_AVATAR" as const,
+        boundAt: null,
+        noteId: null,
+      };
+      const upload = await tx.noteUpload.findFirst({ where });
       if (!upload) throw new AppError("NOT_FOUND", "头像上传不存在", 404);
       const task = await tx.accountCancellationFileDeletion.upsert({
         where: { storageKey: upload.storageKey },
@@ -96,10 +100,14 @@ export async function DELETE(request: NextRequest) {
         update: {},
         select: { id: true },
       });
-      await tx.noteUpload.delete({ where: { id: upload.id } });
+      const removed = await tx.noteUpload.deleteMany({ where });
+      if (removed.count !== 1) throw new AppError("CONFLICT", "头像状态已变化，请稍后重试", 409);
       return task.id;
     });
-    const pending = await drainAccountCancellationFiles([taskId]);
+    const pending = await drainAccountCancellationFiles([taskId]).catch(() => {
+      console.error("profile avatar discard file cleanup deferred");
+      return 1;
+    });
     return ok({ discarded: true, fileCleanup: pending > 0 ? "pending" : "complete" });
   } catch (error) {
     return failFromError(error);

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { EvidenceStatus, P4MinimumMemoryCategory, P4PromotionEligibility, P4PromotionReason, SemanticMemoryStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { isCurrentNoteMemory } from "./noteMemoryVisibility";
 
 export const P4_ELIGIBILITY_READ_AUTHORITY_VERSION = "p4_eligibility_read_integrity_v1" as const;
 export const P4_ELIGIBILITY_READ_GOLD_SHA256 = "a84734324a4ff7f64f79b854a0fabf6f800ee35213ef66e3db7228f7930f76f9";
@@ -24,7 +25,8 @@ export const loadP4BoundSource = async (userId: string, sourceMemoryVersionId: s
   const source = await prisma.semanticMemoryVersion.findFirst({ where: { id: sourceMemoryVersionId, userId }, include: { semanticMemory: true } });
   if (!source || source.semanticMemory.currentVersionId !== source.id || source.semanticMemory.status !== SemanticMemoryStatus.ACTIVE && source.semanticMemory.status !== SemanticMemoryStatus.USER_CORRECTED) return null;
   const evidence = source.semanticMemory.projectionEvidenceId ? await prisma.evidence.findUnique({ where: { id: source.semanticMemory.projectionEvidenceId }, include: { rawMemory: { include: { events: { orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 1 } } } } }) : null;
-  if (!evidence || evidence.userId !== userId || evidence.status !== EvidenceStatus.ACTIVE || !evidence.rawMemory || ["TOMBSTONE", "REDACTION"].includes(evidence.rawMemory.events[0]?.eventType ?? "")) return null;
+  if (!evidence || evidence.userId !== userId || evidence.status !== EvidenceStatus.ACTIVE || !evidence.rawMemory || evidence.rawMemory.userId !== userId || ["TOMBSTONE", "REDACTION"].includes(evidence.rawMemory.events[0]?.eventType ?? "")) return null;
+  if (!(await isCurrentNoteMemory(prisma, evidence.rawMemory))) return null;
   return { source, evidence, raw: evidence.rawMemory };
 };
 

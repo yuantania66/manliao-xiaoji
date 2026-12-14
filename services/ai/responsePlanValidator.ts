@@ -200,7 +200,7 @@ const collectOrdinaryHandoffFailures = ({
   }
   if (
     handoffAction === "continue_established_frame" ||
-    handoffAction === "continue_established_thread"
+    (handoffAction === "continue_established_thread" && plan.questionPolicy.mode === "none")
   ) {
     if (/[？?]/u.test(normalized)) failures.push("ordinary_handoff:question_forbidden_for_selected_move");
   }

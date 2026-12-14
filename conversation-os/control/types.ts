@@ -542,6 +542,7 @@ export type ResponsePlan = {
   positiveFunctionContract: PositiveFunctionContract | null;
   interactionMoveHandoffPlan: InteractionMoveHandoffPlan | null;
   ordinaryPosture: OrdinaryPosturePlan | null;
+  briefAcknowledgement?: true;
   questionPolicy: { mode: "none" | "optional_after_answer" | "one_low_pressure_question"; reason: string };
   closurePolicy: { mode: "forbid_closure" | "allow_pause" | "allow_idle" | "end_conversation"; reason: string };
   tone: string[];

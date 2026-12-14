@@ -24,7 +24,7 @@ async function main() {
   const originalEnv = { ...process.env };
   const monotonicStart = performance.now();
   // Freeze only the price's calendar date, preserving elapsed-time behavior.
-  Date.now = () => Date.parse("2026-11-10T10:39:26.000Z") + Math.floor(performance.now() - monotonicStart);
+  Date.now = () => Date.parse("2026-12-07T13:46:45.000Z") + Math.floor(performance.now() - monotonicStart);
   let dispatches = 0;
   let fixtureIndex = 0;
   let transport: typeof fetch = async () => { throw new Error("Synthetic transport was not configured"); };
@@ -47,7 +47,7 @@ async function main() {
     await promises.writeFile(path.join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { paths: { "@/*": [path.join(sourceRoot, "*")] }, esModuleInterop: true } }));
     // The only production-source substitution is the fixed ledger directory.
     // No test override is introduced into the deployed implementation.
-    for (const name of ["modelProvider.ts", "egressProjection.ts", "piiRedaction.ts", "stagingModelBudget.ts", "stagingBudgetLedger.ts", "types.ts"]) {
+    for (const name of ["modelProvider.ts", "chatStageTiming.ts", "egressProjection.ts", "piiRedaction.ts", "stagingModelBudget.ts", "stagingBudgetLedger.ts", "types.ts"]) {
       const original = await promises.readFile(path.join(sourceRoot, "services/ai", name), "utf8");
       const copied = name === "stagingModelBudget.ts" ? original.replace(JSON.stringify(STAGING_BUDGET_DIRECTORY), JSON.stringify(ledgerDirectory)) : original;
       if (name === "stagingModelBudget.ts") assert.notEqual(copied, original, "Expected one fixed ledger path substitution");
@@ -80,7 +80,7 @@ async function main() {
 
     configure();
     const estimate = { provider: "qwen", model, baseUrl: STAGING_VERIFIED_PRICE.endpoint };
-    const verifiedAt = Date.parse("2026-11-10T10:39:26.000Z");
+    const verifiedAt = Date.parse("2026-12-07T13:46:45.000Z");
     const expiresAt = Date.parse(STAGING_VERIFIED_PRICE.validUntil);
     assert.equal(expiresAt - verifiedAt, 7 * 24 * 60 * 60 * 1000, "Approved evidence validity is exactly seven days");
     assert.equal(stagingBudgetUpperCost({ ...estimate, now: expiresAt - 1 }), reservation);
@@ -148,6 +148,42 @@ async function main() {
     assert.equal((await cancelled.ledger.readBudgetSnapshot(cancelled.ledgerPath)).ledger.reservations.length, 0);
     checks.push("queued-cancellation-leaves-the-active-flight-and-does-not-reserve");
 
+    const preDispatch = await fixture();
+    const previous = await preDispatch.ledger.reserveBudget(preDispatch.ledgerPath, reservation);
+    await preDispatch.ledger.settleBudget(preDispatch.ledgerPath, previous.id, 264);
+    const previousBytes = await promises.readFile(preDispatch.ledgerPath, "utf8");
+    const preDispatchPath = await promises.realpath(preDispatch.ledgerPath);
+    for (const reason of ["caller-cancelled", "price-expired"] as const) {
+      const beforeDispatch = new AbortController();
+      let intercepted = false;
+      promises.rename = async (...args: Parameters<typeof promises.rename>) => {
+        await originalRename(...args);
+        if (String(args[1]) === preDispatchPath && !intercepted) {
+          intercepted = true;
+          if (reason === "caller-cancelled") beforeDispatch.abort();
+          else Date.now = () => expiresAt;
+        }
+      };
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(
+          preDispatch.provider.callModel({ messages, model, signal: beforeDispatch.signal }),
+          reason === "caller-cancelled"
+            ? { name: "ModelCallCancelledError" }
+            : { details: { budgetGuard: "PRICE_NOT_CURRENT" } }
+        );
+        assert(intercepted, "Interrupted only after the new reservation was written");
+      } finally {
+        Date.now = clock;
+        promises.rename = originalRename;
+        syncBuiltinESMExports();
+      }
+      assert.equal(dispatches, beforePrivacy, reason);
+      assert.equal(await promises.readFile(preDispatch.ledgerPath, "utf8"), previousBytes, reason);
+      await assert.rejects(promises.lstat(`${preDispatch.ledgerPath}.flight`), { code: "ENOENT" });
+    }
+    checks.push("cancelled-or-expired-after-hold-before-transport-restores-the-byte-identical-ledger");
+
     const normal = await fixture();
     let active = 0;
     let peak = 0;
@@ -175,16 +211,17 @@ async function main() {
     checks.push("actual-provider-transport-is-serial-reserves-before-send-and-settles-trusted-usage");
 
     transport = async () => response();
-    for (let i = 4; i < 100; i += 1) await normal.call();
+    for (let i = 4; i < 200; i += 1) await normal.call();
     const beforeLimit = dispatches;
     await assert.rejects(normal.call());
     await assert.rejects(normal.call());
     assert.equal(dispatches, beforeLimit);
     const exhausted = await normal.ledger.readBudgetSnapshot(normal.ledgerPath);
-    assert.equal(exhausted.ledger.reservations.length, 100);
-    assert.equal(exhausted.committedMicroCny, 100 * 264);
+    assert.equal(exhausted.ledger.requestLimit, 200);
+    assert.equal(exhausted.ledger.reservations.length, 200);
+    assert.equal(exhausted.committedMicroCny, 200 * 264);
     assert.equal(exhausted.ledger.halted, true);
-    checks.push("100-total-reservations-persist-and-101st-plus-retries-never-dispatch");
+    checks.push("200-total-reservations-persist-and-201st-plus-retries-never-dispatch");
 
     const monetary = await fixture();
     transport = async () => response({ prompt_tokens: 700000, completion_tokens: 0, total_tokens: 700000 });
@@ -212,7 +249,26 @@ async function main() {
     const cancelledAfterSend = await settledCancellation.ledger.readBudgetSnapshot(settledCancellation.ledgerPath);
     assert.equal(cancelledAfterSend.committedMicroCny, 264, "trusted usage is settled even if the caller canceled");
     assert.equal(cancelledAfterSend.ledger.halted, false);
+    assert.equal(cancelledAfterSend.ledger.reservations.length, 1);
     checks.push("staging-redacts-outbound-text-and-settles-verified-usage-on-cancellation");
+
+    const unknownCancellation = await fixture();
+    const outbound = new AbortController();
+    const beforeUnknownCancellation = dispatches;
+    transport = async () => {
+      outbound.abort();
+      throw new DOMException("Synthetic lost usage after dispatch", "AbortError");
+    };
+    await assert.rejects(
+      unknownCancellation.provider.callModel({ messages, model, signal: outbound.signal }),
+      { name: "ModelCallCancelledError" }
+    );
+    const unknownAfterSend = await unknownCancellation.ledger.readBudgetSnapshot(unknownCancellation.ledgerPath);
+    assert.equal(dispatches, beforeUnknownCancellation + 1);
+    assert.equal(unknownAfterSend.ledger.reservations.length, 1);
+    assert.equal(unknownAfterSend.committedMicroCny, reservation);
+    assert.equal(unknownAfterSend.ledger.haltReason, "unknown_result");
+    checks.push("dispatched-cancellation-with-unknown-usage-retains-the-hold-and-halts");
 
     const failures: Array<[string, typeof fetch]> = [
       ["http-failure", async () => new Response("{}", { status: 503 })],
@@ -293,7 +349,7 @@ async function main() {
     }
     checks.push("real-safety-greeting-understanding-memory-and-all-known-auxiliary-callers-cannot-bypass-closed-trial");
     console.log(JSON.stringify({ status: "PASS_LOCAL_ONLY", checks, syntheticTransportRequests: dispatches,
-      realExternalRequests: 0, capMicroCny: 20_000_000, requestLimit: 100,
+      realExternalRequests: 0, capMicroCny: 20_000_000, requestLimit: 200,
       sourceFixtureDifference: "fixed ledger directory only", installedTrialEnabled: false }, null, 2));
   } finally {
     globalThis.fetch = originalFetch;

@@ -1,4 +1,4 @@
-import { MessageRole, MessageStatus } from "@prisma/client";
+import { AiGenerationStatus, AiSourceType, MessageRole, MessageStatus } from "@prisma/client";
 import { after, NextRequest } from "next/server";
 
 import { failFromError, ok } from "@/lib/api-response";
@@ -10,7 +10,7 @@ import { prisma } from "@/lib/prisma";
 import { parsePagination, requireNonEmptyString } from "@/lib/validation";
 import { createReviewedChatReply, presentRecoveryApology, presentTerminalChatSupport, recoveryApologyMessageSelect } from "@/services/ai/chatReplyService";
 import { isCommittedPublicationOnly } from "@/services/ai/chatExecutionLifecycle";
-import { startChatSupervision } from "@/services/ai/chatSupervisionPreview";
+import { chatSupervisionWaitMs, stagingChatReplyPriorityEnabled, startChatSupervision } from "@/services/ai/chatSupervisionPreview";
 import { enrichCommittedChatTurn } from "@/services/chat/chatPostReplyMemory";
 import { ensureProactiveChatGreeting } from "@/services/chat/proactiveGreetingService";
 import { extractExperienceFromChatMessage } from "@/services/experience/experienceExtractorService";
@@ -92,6 +92,21 @@ const readStoredTurnResult = async (sessionId: string, userId: string, turnId: s
           metadata.schemaVersion === 1 && metadata.kind === "execution_system_status" && metadata.turnId === turnId;
       })
     : undefined;
+  const failedGeneration = userMessage && !assistantMessage && !systemMessage && chatSupervisionWaitMs()
+    ? await prisma.aiGeneration.findFirst({
+        where: {
+          userId, sessionId, turnId, sourceType: AiSourceType.CHAT, sourceId: turnId,
+          status: AiGenerationStatus.FAILED,
+          executionTrace: { path: ["publication", "outcome"], equals: "withheld" },
+        },
+        select: { createdAt: true },
+        orderBy: { createdAt: "desc" },
+      })
+    : null;
+  const terminalStatus = failedGeneration ? {
+    type: "system_status" as const, code: "PROVIDER_ERROR" as const, retryable: false, turnId,
+    message: "这次回复没有完成。",
+  } : null;
   const serialize = (message: typeof messages[number] | undefined) => message ? {
     id: message.id,
     role: message.role.toLowerCase(),
@@ -103,12 +118,17 @@ const readStoredTurnResult = async (sessionId: string, userId: string, turnId: s
   } : null;
   return {
     status: userMessage
-      ? assistantMessage ? "committed" : systemMessage ? "failed" : "unresolved"
+      ? assistantMessage ? "committed" : systemMessage || terminalStatus ? "failed" : "unresolved"
       : "not_found",
     turnId,
     userMessage: serialize(userMessage),
     assistantMessage: serialize(assistantMessage),
-    systemMessage: serialize(systemMessage),
+    systemMessage: serialize(systemMessage) ?? (terminalStatus && failedGeneration ? {
+      id: `system-status:${turnId}`, role: "system", status: "fallback",
+      content: terminalStatus.message, createdAt: failedGeneration.createdAt.toISOString(),
+      supportFromAssistant: false,
+    } : null),
+    ...(terminalStatus ? { systemStatus: terminalStatus } : {}),
   };
 };
 
@@ -435,6 +455,25 @@ export async function POST(
       return created;
     });
 
+    // Only the request that inserted the owned turn may spend its model budget.
+    // A competing process, reconnect or restart can only read that turn's result.
+    if (chatSupervisionWaitMs() && !userMessageCreated) {
+      const stored = await readStoredTurnResult(sessionId, user.id, message.id);
+      if (!stored.userMessage) throw new AppError("NOT_FOUND", "聊天消息不存在", 404);
+      if (stored.status === "committed") return ok({
+        status: stored.status, userMessage: stored.userMessage, assistantMessage: stored.assistantMessage,
+      });
+      if (stored.status === "failed") return ok({
+        status: stored.status, userMessage: stored.userMessage,
+        systemMessage: stored.systemStatus ? null : stored.systemMessage,
+        systemStatus: stored.systemStatus ?? {
+          type: "system_status", code: "PROVIDER_ERROR", retryable: false, turnId: message.id,
+          message: stored.systemMessage?.content ?? "这次回复没有完成。",
+        },
+      });
+      return ok({ status: "unresolved", userMessage: stored.userMessage }, 202);
+    }
+
     const supervision = startChatSupervision();
     if (userMessageCreated) await createRawMemoryFromChatMessage({
       chatMessageId: message.id,
@@ -548,18 +587,22 @@ export async function POST(
       );
     }
 
-    after(async () => {
-      if (supervision && userMessageCreated) {
-        await enrichCommittedChatTurn({ userId: user.id, sessionId, messageId: message.id }).catch((error) => {
-          console.error("chat memory enrichment failed after reply", error);
-        });
-      }
-      try {
-        await refreshEpisodeSummaryForSession({ userId: user.id, sessionId });
-      } catch (error) {
-        console.error("episode summary refresh failed after Assistant commit", error);
-      }
-    });
+    if (supervision && stagingChatReplyPriorityEnabled()) {
+      console.info("CHAT_BACKGROUND_MODE", '{"status":"skipped_for_reply_priority"}');
+    } else {
+      after(async () => {
+        if (supervision && userMessageCreated) {
+          await enrichCommittedChatTurn({ userId: user.id, sessionId, messageId: message.id }).catch((error) => {
+            console.error("chat memory enrichment failed after reply", error);
+          });
+        }
+        try {
+          await refreshEpisodeSummaryForSession({ userId: user.id, sessionId });
+        } catch (error) {
+          console.error("episode summary refresh failed after Assistant commit", error);
+        }
+      });
+    }
 
     return ok(
       {

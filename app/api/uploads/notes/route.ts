@@ -7,8 +7,9 @@ import { failFromError, ok } from "@/lib/api-response";
 import { requireUser } from "@/lib/auth";
 import { AppError } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
+import { drainAccountCancellationFiles } from "@/services/auth/accountCancellationService";
 
-import { getNoteUploadRoot, hashUploadToken, removeNoteUploadFile, uploadIdFromUrl } from "./storage";
+import { getNoteUploadRoot, hashUploadToken, uploadIdFromUrl } from "./storage";
 
 export const runtime = "nodejs";
 
@@ -102,15 +103,30 @@ export async function DELETE(request: NextRequest) {
     }
     const ids = body.urls.map((value) => typeof value === "string" ? uploadIdFromUrl(value) : null);
     if (ids.some((id) => !id)) throw new AppError("VALIDATION_ERROR", "urls 包含无效上传地址", 400);
-    const uploads = await prisma.noteUpload.findMany({
-      where: { id: { in: ids as string[] }, userId: user.id, noteId: null, purpose: "NOTE_MEDIA" },
+    const discarded = await prisma.$transaction(async (tx) => {
+      // Keep the shared cleanup queue's lock order consistent with account cancellation.
+      const users = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "User" WHERE "id" = ${user.id} FOR UPDATE
+      `;
+      if (users.length !== 1) throw new AppError("UNAUTHORIZED", "请先登录", 401);
+      const where = { id: { in: ids as string[] }, userId: user.id, noteId: null, purpose: "NOTE_MEDIA" as const };
+      const uploads = await tx.noteUpload.findMany({ where });
+      if (uploads.length !== new Set(ids).size) throw new AppError("NOT_FOUND", "上传文件不存在或不可清理", 404);
+      const tasks = await Promise.all(uploads.map((upload) => tx.accountCancellationFileDeletion.upsert({
+        where: { storageKey: upload.storageKey },
+        create: { storageKey: upload.storageKey },
+        update: {},
+        select: { id: true },
+      })));
+      // A concurrent note save must either bind first or observe a revoked upload.
+      const removed = await tx.noteUpload.deleteMany({ where });
+      if (removed.count !== uploads.length) throw new AppError("CONFLICT", "图片状态已变化，请稍后重试", 409);
+      return { deleted: removed.count, taskIds: tasks.map((task) => task.id) };
     });
-    if (uploads.length !== new Set(ids).size) throw new AppError("NOT_FOUND", "上传文件不存在或不可清理", 404);
-    await Promise.all(uploads.map((upload) => removeNoteUploadFile(upload.storageKey)));
-    await prisma.noteUpload.deleteMany({
-      where: { id: { in: ids as string[] }, userId: user.id, noteId: null, purpose: "NOTE_MEDIA" },
+    await drainAccountCancellationFiles(discarded.taskIds).catch(() => {
+      console.error("note upload discard file cleanup deferred");
     });
-    return ok({ deleted: uploads.length });
+    return ok({ deleted: discarded.deleted });
   } catch (error) {
     return failFromError(error);
   }

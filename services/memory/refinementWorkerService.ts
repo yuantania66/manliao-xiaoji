@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { EvidenceRole, EvidenceTargetType, EvidenceType, Prisma, RefinementStatus, RefinementStep } from "@prisma/client";
 
 import { prisma } from "@/lib/prisma";
+import { isCurrentNoteMemory } from "./noteMemoryVisibility";
 
 import { createEvidenceFromRawMemory, linkEvidenceToTarget } from "./evidenceService";
 import { dispatchEvidenceToProjections } from "./projection/projectionDispatcher";
@@ -16,6 +17,11 @@ import {
 
 const asJson = (value: unknown): Prisma.InputJsonValue => value as Prisma.InputJsonValue;
 const RAW_MEMORY_MISSING_ERROR = "RawMemory is missing for refinement job.";
+const NOTE_MEMORY_NOT_CURRENT_ERROR = "Note memory is no longer current for refinement.";
+const failSupersededNoteJob = async (jobId: string): Promise<ProcessRefinementJobResult> => {
+  await markRefinementJobFailed({ jobId, error: NOTE_MEMORY_NOT_CURRENT_ERROR });
+  return { outcome: "failed", jobId, error: NOTE_MEMORY_NOT_CURRENT_ERROR };
+};
 
 export type ProcessRefinementJobResult =
   | { outcome: "succeeded"; jobId: string }
@@ -154,6 +160,7 @@ const processClaimedRawCapturedJob = async (
       sourceType: true,
       sourceId: true,
       sourceRevision: true,
+      content: true,
       occurredAt: true,
       createdAt: true,
     },
@@ -176,6 +183,8 @@ const processClaimedRawCapturedJob = async (
       error: RAW_MEMORY_MISSING_ERROR,
     };
   }
+
+  if (!(await isCurrentNoteMemory(prisma, rawMemory))) return failSupersededNoteJob(runningJob.id);
 
   const nextJob = await createRefinementJobForRawMemory({
     rawMemoryId: rawMemory.id,
@@ -264,6 +273,7 @@ const processClaimedRawToSegmentationJob = async (
       sourceType: true,
       sourceId: true,
       sourceRevision: true,
+      content: true,
       payload: true,
       occurredAt: true,
     },
@@ -283,17 +293,27 @@ const processClaimedRawToSegmentationJob = async (
     return { outcome: "failed", jobId: runningJob.id, error: RAW_MEMORY_MISSING_ERROR };
   }
 
+  if (!(await isCurrentNoteMemory(prisma, rawMemory))) return failSupersededNoteJob(runningJob.id);
+
   const segmentation = createDeterministicSegmentationMetadata({
     rawMemoryId: rawMemory.id,
     payload: rawMemory.payload,
   });
-  const evidence = await createEvidenceFromRawMemory({
-    rawMemoryId: rawMemory.id,
-    evidenceType: EvidenceType.RAW_SEGMENTATION,
-    evidenceText: stableJsonStringify(segmentation),
-    confidence: 0.5,
-    weight: 0.5,
-  });
+  let evidence;
+  try {
+    evidence = await createEvidenceFromRawMemory({
+      rawMemoryId: rawMemory.id,
+      evidenceType: EvidenceType.RAW_SEGMENTATION,
+      evidenceText: stableJsonStringify(segmentation),
+      confidence: 0.5,
+      weight: 0.5,
+    });
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "NOTE_MEMORY_NOT_CURRENT") {
+      return failSupersededNoteJob(runningJob.id);
+    }
+    throw error;
+  }
   const evidenceLink = await linkEvidenceToTarget({
     evidenceId: evidence.id,
     targetType: EvidenceTargetType.RAW_SEGMENTATION,

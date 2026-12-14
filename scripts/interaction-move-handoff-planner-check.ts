@@ -1204,23 +1204,17 @@ assert(preflightResponsePlan(
   inPlaceAnswerAuthority
 ).failureReasons.includes("interaction_move_handoff_answer_obligation_authority_mismatch"));
 
-const punctuationInvariantPlans = ["嗨，你好呀。", "嗨，你好呀？"].map((assistantText) =>
+const [statementPlan, questionPlan] = ["嗨，你好呀。", "嗨，你好呀？"].map((assistantText) =>
   buildV1ResponsePlan({
     message: "你好",
     relationKind: "reciprocates_move",
     assistantText,
   })
 );
-assert.deepEqual(
-  punctuationInvariantPlans.map((item) => ({
-    handoff: item.interactionMoveHandoffPlan,
-    totalQuestionPolicy: item.questionPolicy,
-  })),
-  [0, 1].map(() => ({
-    handoff: punctuationInvariantPlans[0].interactionMoveHandoffPlan,
-    totalQuestionPolicy: punctuationInvariantPlans[0].questionPolicy,
-  }))
-);
+assert.deepEqual(statementPlan.interactionMoveHandoffPlan, questionPlan.interactionMoveHandoffPlan);
+assert.equal(statementPlan.questionPolicy.mode, "optional_after_answer");
+assert.equal(questionPlan.questionPolicy.mode, "none");
+assert(!questionPlan.responseActions.includes("invite_low_pressure_calibration"));
 
 const wrongAssistantIdHandoff = {
   ...responsePlan.interactionMoveHandoffPlan,

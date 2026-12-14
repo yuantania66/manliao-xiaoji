@@ -38,6 +38,7 @@ import { createClinicalStrategyAdvice } from "@/services/clinical/clinicalAdvice
 import { buildClinicalTrace, buildSafetySkippedClinicalTrace } from "@/services/clinical/clinicalTrace";
 import type { ClinicalTrace } from "@/services/clinical/clinicalTypes";
 import { determineConversationState } from "@/conversation-os/state";
+import { inspectActiveAnswerFrame } from "@/services/clinical/semanticEvidence";
 import {
   assembleConversationControlContext,
   buildDialogueState,
@@ -126,6 +127,9 @@ type PreparedIntent = {
   originalRecent: AiConversationMessage[];
   originalContext: ReturnType<typeof assembleConversationControlContext>;
   conversationState: ReturnType<typeof determineConversationState>;
+  invitationTurnId?: string;
+  acknowledgementTurnId?: string;
+  confirmedTextTaskTurnId?: string;
 };
 
 const keepExplicitBoundaries = (
@@ -143,6 +147,21 @@ const keepExplicitBoundaries = (
     ...selection, recentMessages, historicalOriginals: [],
     trace: { ...selection.trace, intent: "correct", context: "recent", contextCount: recentMessages.length },
   };
+};
+
+const briefAcknowledgementPattern = /^(?:嗯+|哦+|啊+|好(?:的)?|行|是的)(?:呢|吧|呀)?[，。！.!…]*$/u;
+
+const adjacentInvitationFor = (selection: ChatIntentSelection, context: PreparedIntent["originalContext"]) => {
+  const latest = context.adjacentTurns.at(-1);
+  const question = context.activeAnswerFrame.question;
+  if (!selection.answerToId || latest?.role !== "assistant" || latest.id !== selection.answerToId ||
+      context.interaction.stopIntent ||
+      context.interaction.affect === "negative" || context.semanticEvidence.source !== "current_user_message" ||
+      context.responsePreferences?.questionBoundary?.permission === "forbid" || context.responsePreferences?.offersExpressionEntry ||
+      context.repairSignal || context.correction || context.evidenceSignals.explicitAdviceRequest ||
+      context.interactionMoveHandoffEnvelopePresent ||
+      !question || question.length > 160 || context.activeAnswerFrame.type !== "open_question") return null;
+  return { ...latest, content: question };
 };
 
 export type ChatReplyResult = {
@@ -546,16 +565,23 @@ const executeChatReply = async ({
   });
   const baseCompatibilityClinicalTrace = compatibilityClinicalTrace;
   const createPlanAttempt = (
-    recoveryDirective: ResponsePlanRecoveryDirective | null = null
+    recoveryDirective: ResponsePlanRecoveryDirective | null = null,
+    includeOrdinaryContinuation = true,
   ) => {
     compatibilityClinicalTrace = baseCompatibilityClinicalTrace;
+    // A locally bound acknowledgement or confirmation already resolves the ordinary intent.
+    const resolvesOrdinaryHandoff = includeOrdinaryContinuation &&
+      (preparedIntent?.acknowledgementTurnId || preparedIntent?.confirmedTextTaskTurnId);
     const plan = createResponsePlan({
       context: controlContext,
       interpretation,
       dialogueState,
-      ordinaryHandoffBoundary,
+      ordinaryHandoffBoundary: resolvesOrdinaryHandoff ? null : ordinaryHandoffBoundary,
       replyRecall,
       recoveryDirective,
+      invitationTurnId: includeOrdinaryContinuation ? preparedIntent?.invitationTurnId : undefined,
+      acknowledgementTurnId: includeOrdinaryContinuation ? preparedIntent?.acknowledgementTurnId : undefined,
+      confirmedTextTaskTurnId: includeOrdinaryContinuation ? preparedIntent?.confirmedTextTaskTurnId : undefined,
       clinicalAdviceProvider: ({ need }) => {
         const clinicalContext = buildClinicalContext({
           conversationId,
@@ -728,12 +754,26 @@ const executeChatReply = async ({
   const attemptIds: string[] = [];
   try {
     if (supervised) {
+      let publicationPlan = { plan: responsePlan, preflight: planPreflight, clinicalTrace };
       const { generation: selected, candidates, publication } = await supervised.finish((signal, repair, safetyOpening, useRawSafetyContext) => {
         const constraint = repair
           ? safetyOpening ? formatSafetyOpeningRewrite(repair, safetyOpening) : formatSafetyRewrite(repair)
           : safetyOpening ?? null;
+        if (useRawSafetyContext && (preparedIntent?.invitationTurnId || responsePlan.briefAcknowledgement || preparedIntent?.confirmedTextTaskTurnId)) {
+          const speculativeClinicalTrace = compatibilityClinicalTrace;
+          const safety = createPlanAttempt(null, false);
+          compatibilityClinicalTrace = speculativeClinicalTrace;
+          const preflight = preflightResponsePlan(safety.plan, responsePlanPreflightAuthority);
+          publicationPlan = { ...safety, preflight };
+          if (!preflight.passed) return Promise.resolve(unavailableSupervisedGeneration());
+          return generateSurface(constraint, safety.plan, signal, undefined, true);
+        }
         return generateSurface(constraint, responsePlan, signal, undefined, useRawSafetyContext);
-      });
+      }, responsePlan.briefAcknowledgement ? draft => {
+        // Ordinary-only surface formatting. The safety lane keeps the full draft.
+        if (/^(?:好(?:呀|呢|嘞)?|嗯[，,]?好)[。！.!]?$/u.test(draft.text.trim())) return draft;
+        return { ...draft, text: "好呀。" };
+      } : undefined);
       const attempts: ChatExecutionTrace["attempts"] = candidates.map((generation, index) => ({
         attemptId: createExecutionIdentity({}).requestId,
         phase: selected && index === candidates.length - 1 ? "GENERATED" : "REJECTED",
@@ -741,8 +781,9 @@ const executeChatReply = async ({
       }));
       const failure = classifyPublicationFailure(publication);
       const phase = selected ? "GENERATED" as const : "FAILED" as const;
+      const { plan: finalPlan, preflight: finalPreflight } = publicationPlan;
       const execution: ChatExecutionTrace = {
-        ...executionIdentity, conversationId, planId: responsePlan.planId, phase, planPreflight, planPreflightAttempts,
+        ...executionIdentity, conversationId, planId: finalPlan.planId, phase, planPreflight: finalPreflight, planPreflightAttempts,
         attempts,
         publication: { ...publication, ...(selected ? { winnerAttemptId: attempts.at(-1)?.attemptId } : {}) },
         transitions: [...requestStartTransitions, ...planPreflightTransitions, { phase, reason: `Two-track publication: ${publication.outcome}.` }],
@@ -750,8 +791,8 @@ const executeChatReply = async ({
       };
       const controlTrace: ConversationControlTrace = {
         context: controlContext, interpretation, interpretationModel: interpreted.modelTrace,
-        dialogueState, responsePlan, clinicalInvoked: Boolean(responsePlan.clinicalStrategy), validation: [],
-        stateUpdate: { answeredObligations: [], remainingOpenLoops: responsePlan.answerObligations.map(item => item.id),
+        dialogueState, responsePlan: finalPlan, clinicalInvoked: Boolean(finalPlan.clinicalStrategy), validation: [],
+        stateUpdate: { answeredObligations: [], remainingOpenLoops: finalPlan.answerObligations.map(item => item.id),
           obligationTransitions: [], notes: ["Publication permission does not verify that the reply fulfilled the ResponsePlan." ] },
       };
       return {
@@ -760,7 +801,7 @@ const executeChatReply = async ({
         finalSource: selected ? "llm" : "constraint_failure",
         rewriteAttempted: publication.stages.some(({ stage }) => stage === "safety_rewrite"),
         regenerateAttempted: candidates.length > 1, fallbackUsed: false,
-        clinicalTrace, helpingTrace, controlTrace, execution,
+        clinicalTrace: publicationPlan.clinicalTrace, helpingTrace, controlTrace, execution,
       };
     }
     const handoffTargetMessage = responsePlan.interactionMoveHandoffPlan
@@ -1039,7 +1080,7 @@ export const createChatReply = async (input: CreateChatReplyInput): Promise<Chat
   const recalledContext = structuredClone(input.recalledContext);
   const supervised = beginChatSupervisedPublication({
     currentTurnId: identity.turnId, currentUserMessage: input.userMessage, recentMessages, recalledContext,
-  }, input.supervision);
+  }, { ...input.supervision, reservesIntentCall: true });
   let intent: ChatIntentSelection | undefined;
   try {
     const result = await supervised.waitForTurn(async () => {
@@ -1049,19 +1090,47 @@ export const createChatReply = async (input: CreateChatReplyInput): Promise<Chat
         conversationId: input.conversationId, currentTurnId: identity.turnId, userMessage: input.userMessage,
         recentMessages: visibleRecent, conversationState,
       });
+      const brief = input.userMessage.trim();
+      const isBriefAcknowledgement = briefAcknowledgementPattern.test(brief);
       const selection = await selectChatIntent({
         turnId: identity.turnId, userMessage: input.userMessage, recentMessages: visibleRecent,
         signal: supervised.signal, availableMs: supervised.availableBeforeGenerationMs(),
         loadReplyRecall: input.userId && input.userId !== "anonymous" ? input.loadIntentHistory : undefined,
-        allowHistory: async () => !originalContext.interaction.stopIntent &&
+        allowHistory: async () => !isBriefAcknowledgement && !originalContext.interaction.stopIntent &&
           !originalContext.repairSignal && !originalContext.correction && !isHistoryLookupCancelled(input.userMessage) &&
           await supervised.permitsHistoryLookup(),
       });
       intent = keepExplicitBoundaries(selection, originalContext);
+      const invitation = adjacentInvitationFor(intent, originalContext);
+      const previous = visibleRecent.at(-1);
+      const frame = !invitation && previous?.role === "assistant" && previous.id &&
+        isBriefAcknowledgement && !originalContext.interaction.stopIntent &&
+        !originalContext.repairSignal && !originalContext.interactionMoveHandoffEnvelopePresent
+        ? inspectActiveAnswerFrame({
+            userTurn: brief.replace(/^好的(?=[。！.!…]*$)/u, "好").replace(/^是的(?=[。！.!…]*$)/u, "是"),
+            recentMessages: visibleRecent,
+          }) : null;
+      const pendingQuestion = frame?.frame?.question ?? "";
+      const requestsNextStep = /(?:要我|让我|我(?:来|能|先|可以)帮你|你想(?:换|继续|接着)|要不要(?:换|继续|接着)|就这么定|按这个(?:做|来))/u.test(pendingQuestion);
+      const confirmedTextTask = frame?.compatible && frame.frame?.type === "yes_no" && requestsNextStep &&
+        /(?:整理|总结|改写|润色|写成|列出).{0,32}(?:这[句段条]|刚才|小记|文案)/u.test(pendingQuestion) &&
+        visibleRecent.at(-2)?.role === "user" ? previous : undefined;
+      const acknowledgement = frame?.previousAssistantMessage && !frame.compatible && !requestsNextStep ? previous : undefined;
+      const confirmation = frame?.previousAssistantMessage && (frame.compatible || requestsNextStep) &&
+        (confirmedTextTask || !intent.recentMessages.some(message => message.id === previous?.id)) ? previous : undefined;
+      const adjacent = invitation ?? acknowledgement ?? confirmation;
+      if (adjacent) {
+        const recent = confirmation ? visibleRecent.slice(-2) : [adjacent];
+        intent = {
+          ...intent,
+          recentMessages: recent,
+          trace: { ...intent.trace, context: "recent", contextCount: recent.length },
+        };
+      }
       return executeChatReply({
         ...input, requestId: identity.requestId, currentTurnId: identity.turnId, includeDebugTrace: false,
         recentMessages: intent.recentMessages, understandingContext: null, episodeMemoryCandidates: [],
-        preparedIntent: { selection: intent, originalRecent: recentMessages, originalContext, conversationState },
+        preparedIntent: { selection: intent, originalRecent: recentMessages, originalContext, conversationState, invitationTurnId: invitation?.id, acknowledgementTurnId: acknowledgement?.id, confirmedTextTaskTurnId: confirmedTextTask?.id },
       }, supervised);
     });
     if (!result.execution.publication) result.execution.publication = await supervised.holdBeforeGeneration();

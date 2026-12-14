@@ -17,6 +17,7 @@ import {
   generateProactiveGreeting,
   type ProactiveGreetingGenerationResult,
 } from "@/services/ai/proactiveGreeting";
+import { stagingChatReplyPriorityEnabled } from "@/services/ai/chatSupervisionPreview";
 import { AiConversationMessage } from "@/services/ai/types";
 import { createRawMemoryFromChatMessage } from "@/services/memory/rawMemoryService";
 
@@ -151,6 +152,8 @@ export const ensureProactiveChatGreeting = async ({
   force?: boolean;
   dedupeWindowMs?: number;
 }): Promise<ProactiveGreetingEnsureResult> => {
+  if (stagingChatReplyPriorityEnabled()) return { status: "not_due" };
+
   const latestMessage = await prisma.chatMessage.findFirst({
     where: {
       sessionId,

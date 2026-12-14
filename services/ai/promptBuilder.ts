@@ -342,7 +342,8 @@ const surfaceConstraintsFor = (responsePlan: ResponsePlan) => {
   if (responsePlan.responseActions.includes("acknowledge_without_psychologizing")) {
     constraints.push(
       "Acknowledge only content explicit in the current user message.",
-      "Do not add generic causal mechanisms, inferred benefits, positive reframing, or praise not expressed by the user."
+      "Do not add generic causal mechanisms, inferred benefits, positive reframing, or praise not expressed by the user.",
+      "For a low-energy or short turn, give a brief, natural acknowledgement. Do not analyze it, ask what the user means, or ask what should happen next. Leave room for silence."
     );
   }
   if (responsePlan.responseActions.includes("establish_assistant_identity")) {
@@ -375,10 +376,9 @@ const surfaceConstraintsFor = (responsePlan: ResponsePlan) => {
   }
   if (responsePlan.responseActions.includes("invite_low_pressure_calibration")) {
     constraints.push(
-      "State only that the current meaning is still uncertain; do not assign a meaning to the message form.",
-      "Ask exactly one low-pressure question about what the user wants the assistant to do next, not about what the message means.",
-      "Never suggest that the input might be a test, probe, greeting, casual message, random typing, score, code, signal, or hidden meaning.",
-      "Do not use reassurance, presence claims, receipt language, or a counselling reflection as a substitute for calibration."
+      "Respond gently to what is clear in the user's message. Leave room for them to stop or continue at their own pace.",
+      "Do not ask the user to explain their intent, decide what should happen next, or choose a topic. Do not speculate about the form of their message.",
+      "If questionPolicy calls for a question, use one very light, natural opening the user can leave unanswered. If no question is called for, keep any opening in statement form."
     );
   }
   if (responsePlan.responseActions.includes("continue_established_frame")) {
@@ -391,7 +391,9 @@ const surfaceConstraintsFor = (responsePlan: ResponsePlan) => {
   if (responsePlan.responseActions.includes("continue_established_thread")) {
     constraints.push(
       "Continue only the established current-session thread supported by the visible history.",
-      "Add one concrete conversational function without a new question; do not infer meaning from the current message form.",
+      responsePlan.questionPolicy.mode === "optional_after_answer"
+        ? "Add one concrete next conversational point. After acknowledging the detail, one easy, related question is optional."
+        : "Add one concrete conversational function without a new question; do not infer meaning from the current message form.",
       "Do not return a bare receipt, echo, or presence statement."
     );
   }

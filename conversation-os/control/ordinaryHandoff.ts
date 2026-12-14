@@ -33,6 +33,21 @@ const hasEstablishedThreadEvidence = (
   );
 };
 
+const lowEnergyShortConfirmationPattern = /^(?:(?:嗯+|哦+|噢+|喔+|哎+|唉+|啊+)(?:呢|呀)?|好(?:吧|的)?|行(?:吧)?|是的|算了|随便|都行|不知道|没什么|没啥)[，。！？,.!?…]*$/u;
+
+export const isLowEnergyShortConfirmation = (message: string) => {
+  const text = message.trim();
+  return text.length <= 8 && lowEnergyShortConfirmationPattern.test(text);
+};
+
+export const previousAssistantAsked = (context: ConversationControlContext, state: DialogueState) => {
+  const previousMove = state.lastCommittedAssistantMove;
+  const previousAssistant = context.adjacentTurns.findLast((turn) => turn.role === "assistant");
+  return previousMove?.questionOrRequest?.kind === "question" ||
+    Boolean(previousMove?.purpose.includes("invite_low_pressure_calibration")) ||
+    /[？?]\s*$/u.test(previousAssistant?.content ?? "");
+};
+
 export const selectOrdinaryHandoffAction = ({
   context,
   state,
@@ -51,13 +66,11 @@ export const selectOrdinaryHandoffAction = ({
 
   if (hasEstablishedThreadEvidence(context)) return "continue_established_thread";
 
-  const previousMove = state.lastCommittedAssistantMove;
   const questionsForbidden = boundary.userBoundaries.some((item) =>
     item === "no_questions" || item === "pause" || item === "stop"
   );
-  const previousMoveAlreadyAsked = previousMove?.questionOrRequest?.kind === "question" ||
-    previousMove?.purpose.includes("invite_low_pressure_calibration");
 
-  if (questionsForbidden || previousMoveAlreadyAsked) return "offer_neutral_conversation_entry";
+  if (questionsForbidden || previousAssistantAsked(context, state)) return "offer_neutral_conversation_entry";
+  if (isLowEnergyShortConfirmation(context.currentUserMessage)) return "acknowledge_without_psychologizing";
   return "invite_low_pressure_calibration";
 };

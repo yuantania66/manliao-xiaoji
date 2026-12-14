@@ -6,18 +6,9 @@ import { failFromError, ok } from "@/lib/api-response";
 import { requireUser } from "@/lib/auth";
 import { AppError } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
-import { isValidDateOnly, parsePagination, requireNonEmptyString } from "@/lib/validation";
+import { isValidDateOnly, parsePagination, requireNonEmptyString, readJsonObject as readJson } from "@/lib/validation";
 import { createRawMemoryFromNote } from "@/services/memory/rawMemoryService";
 import { tokenMatches, uploadIdFromUrl } from "@/app/api/uploads/notes/storage";
-
-const readJson = async (request: Request) => {
-  try {
-    return await request.json();
-  } catch {
-    throw new AppError("VALIDATION_ERROR", "请求体必须是 JSON", 400);
-  }
-};
-
 const getTodayInShanghai = () =>
   new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Shanghai",

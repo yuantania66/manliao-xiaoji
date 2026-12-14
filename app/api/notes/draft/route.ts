@@ -3,16 +3,8 @@ import { NextRequest } from "next/server";
 import { failFromError, ok } from "@/lib/api-response";
 import { requireUser } from "@/lib/auth";
 import { AppError } from "@/lib/errors";
-import { isValidDateOnly } from "@/lib/validation";
+import { isValidDateOnly, readJsonObject as readJson } from "@/lib/validation";
 import { generateNoteDraftForDate } from "@/services/notes/noteDraftService";
-
-const readJson = async (request: Request) => {
-  try {
-    return await request.json();
-  } catch {
-    throw new AppError("VALIDATION_ERROR", "请求体必须是 JSON", 400);
-  }
-};
 
 export async function POST(request: NextRequest) {
   try {

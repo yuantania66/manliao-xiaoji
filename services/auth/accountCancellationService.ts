@@ -12,17 +12,24 @@ export const drainAccountCancellationFiles = async (taskIds: string[]) => {
   let pending = 0;
   for (const task of tasks) {
     try {
+      const referenced = await prisma.noteUpload.findUnique({
+        where: { storageKey: task.storageKey },
+        select: { id: true },
+      });
+      if (referenced) {
+        throw Object.assign(new Error("file_still_referenced"), { code: "FILE_STILL_REFERENCED" });
+      }
       await removeNoteUploadFile(task.storageKey);
-      await prisma.accountCancellationFileDeletion.delete({ where: { id: task.id } });
+      await prisma.accountCancellationFileDeletion.deleteMany({ where: { id: task.id, completedAt: null } });
     } catch (error) {
-      pending += 1;
       const code = error instanceof Error && "code" in error
         ? String((error as NodeJS.ErrnoException).code || "FILE_DELETE_FAILED")
         : "FILE_DELETE_FAILED";
-      await prisma.accountCancellationFileDeletion.update({
-        where: { id: task.id },
+      const retained = await prisma.accountCancellationFileDeletion.updateMany({
+        where: { id: task.id, completedAt: null },
         data: { attempts: { increment: 1 }, lastErrorCode: code.slice(0, 64) },
       });
+      pending += retained.count;
     }
   }
   return pending;

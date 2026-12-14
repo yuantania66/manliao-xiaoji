@@ -190,6 +190,7 @@ const pairedForms = [
   "1", "2", "3", "0", "嗯", "好", "行", "是", "不", "A",
   "？", "。", "…", "🙂", "👍", "啊", "哦", "哈", "7", "9",
 ];
+const lowEnergyAcknowledgements = new Set(["嗯", "好", "行", "啊", "哦"]);
 
 const handoffAction = (plan: ResponsePlan) => plan.responseActions.find((action) => [
   "invite_low_pressure_calibration",
@@ -202,7 +203,12 @@ const run = async () => {
   for (const form of pairedForms) {
     const withoutContext = build({ userMessage: form }).responsePlan;
     const withTopic = build({ userMessage: form, recentMessages: previousTopic }).responsePlan;
-    assert.equal(handoffAction(withoutContext), "invite_low_pressure_calibration", `${form}: no-context path`);
+    if (lowEnergyAcknowledgements.has(form)) {
+      assert.deepEqual(withoutContext.responseActions, ["acknowledge_without_psychologizing"], `${form}: no-context acknowledgement`);
+      assert.equal(withoutContext.questionPolicy.mode, "none", `${form}: no-context question policy`);
+    } else {
+      assert.equal(handoffAction(withoutContext), "invite_low_pressure_calibration", `${form}: no-context path`);
+    }
     assert.equal(handoffAction(withTopic), "continue_established_thread", `${form}: established-topic path`);
     assert.equal(withoutContext.behaviorSource, "ordinary_conversation");
     assert.equal(withTopic.behaviorSource, "ordinary_conversation");

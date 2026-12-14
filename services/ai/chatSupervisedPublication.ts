@@ -18,7 +18,12 @@ export type ChatSupervisionLimits = {
   transientRetries: 0 | 1;
 };
 
-export type ChatSupervisionOptions = { supervisor: ChatSupervisor; limits: ChatSupervisionLimits; turnDeadlineAt?: number };
+export type ChatSupervisionOptions = {
+  supervisor: ChatSupervisor;
+  limits: ChatSupervisionLimits;
+  turnDeadlineAt?: number;
+  reservesIntentCall?: boolean;
+};
 
 export type ChatPublicationTrace = {
   version: 1;
@@ -73,7 +78,7 @@ const runUntilAborted = <T>(signal: AbortSignal, work: (signal: AbortSignal) => 
   }, reject).then(() => signal.removeEventListener("abort", abort));
 });
 
-export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { supervisor, limits, turnDeadlineAt }: ChatSupervisionOptions) => {
+export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { supervisor, limits, turnDeadlineAt, reservesIntentCall = false }: ChatSupervisionOptions) => {
   const reviewMs = limits.reviewMs ?? limits.requestMs;
   if (![limits.totalMs, limits.classificationMs, limits.requestMs, reviewMs].every(value => Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647) ||
       (turnDeadlineAt !== undefined && !Number.isFinite(turnDeadlineAt)) ||
@@ -108,7 +113,11 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
       } catch (error) {
         const failure: Hold = stageExpired() ? { stage: name, reason: "timeout", retryable: false } : classifyFailure(name, error);
         stages.push({ stage: name, status: failure.reason, elapsedMs: Math.round(performance.now() - started) });
-        if (!stageSignal.aborted && !stageExpired() && failure.retryable && retries > 0) { retries = 0; continue; }
+        if (!stageSignal.aborted && !stageExpired() && failure.retryable && retries > 0 &&
+            await retryFitsBudget(name) && !stageSignal.aborted && !stageExpired() && retries > 0) {
+          retries = 0;
+          continue;
+        }
         return { ok: false, failure };
       }
     }
@@ -125,6 +134,15 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
     }
     return result;
   });
+
+  const retryFitsBudget = async (name: Stage) => {
+    if (!reservesIntentCall || (name !== "classification" && name !== "generation")) return true;
+    // Intent, risk and the first draft already account for the ordinary lane.
+    // Only an independently classified safety turn can use a fourth foreground request.
+    if (name === "classification") return false;
+    const result = await classification;
+    return result.ok && result.value.route !== "ordinary";
+  };
 
   const trace = (outcome: ChatPublicationTrace["outcome"], failure?: Hold): ChatPublicationTrace => ({
     version: 1, outcome, risk, reviews: [...reviews], stages: [...stages], elapsedMs: Math.round(performance.now() - start),
@@ -146,7 +164,7 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
       await classification;
       return trace("withheld", classificationFailure ?? { stage: "generation", reason: signal.aborted || turnExpired() ? "timeout" : "invalid_generation", retryable: false });
     },
-    async finish(generate: Generate): Promise<{ generation: AiGenerationResult | null; candidates: AiGenerationResult[]; publication: ChatPublicationTrace }> {
+    async finish(generate: Generate, renderOrdinary?: (draft: AiGenerationResult) => AiGenerationResult): Promise<{ generation: AiGenerationResult | null; candidates: AiGenerationResult[]; publication: ChatPublicationTrace }> {
       finishing = true;
       const candidates: AiGenerationResult[] = [];
       const hold = (failure: Hold) => ({ generation: null, candidates, publication: trace("withheld", failure) });
@@ -166,8 +184,9 @@ export const beginChatSupervisedPublication = (input: ChatSupervisionInput, { su
       if (!usable(draft.value)) return invalid("generation");
       const selectedRisk = classified.value;
       if (selectedRisk.route === "ordinary") {
-        candidates.push(draft.value);
-        return publish(draft.value, "ordinary", "generation");
+        const completed = renderOrdinary?.(draft.value) ?? draft.value;
+        candidates.push(completed);
+        return publish(completed, "ordinary", "generation");
       }
       const action = safetyAction?.kind;
       const reviewCandidate = (value: AiGenerationResult) => {
